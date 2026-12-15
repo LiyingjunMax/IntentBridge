@@ -1,0 +1,58 @@
+import os, json, tempfile, subprocess as sp, pathlib, threading, shutil
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+from pathlib import Path
+root=Path('intent-bridge').absolute()
+testprompt='帮我看看通行证，免费档别动，先别改表'
+result={'intent':'检查通行证配置，暂不修改表格','constraints':['免费档别动','先别改表'],'question':'具体想检查哪一段？'}
+api_hits=[]
+class TestHandler(BaseHTTPRequestHandler):
+ def log_message(self,*args): pass
+ def do_GET(self):
+  self.send_response(200); self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(b'{"models":[]}')
+ def do_POST(self):
+  data=self.rfile.read(int(self.headers.get('content-length',0)))
+  if self.headers.get('content-encoding','')=='zstd':
+   import zstandard as zs
+   data=zs.ZstdDecompressor().stream_reader(data).read()
+  req=json.loads(data)
+  api_hits.append((self.path,req))
+  self.send_response(200)
+  if self.path.endswith('/chat/completions'):
+   self.send_header('Content-Type','application/json');self.end_headers();self.wfile.write(json.dumps({'choices':[{'message':{'content':json.dumps(result,ensure_ascii=False)}}]}).encode())
+  else:
+   self.send_header('Content-Type','text/event-stream');self.end_headers()
+   for event in [{'type':'response.created','response':{'id':'resp_test','object':'response','status':'in_progress'}},{'type':'response.output_item.done','output_index':0,'item':{'id':'msg_test','type':'message','role':'assistant','content':[{'type':'output_text','text':'LOCAL TEST OK'}]}},{'type':'response.completed','response':{'id':'resp_test','object':'response','status':'completed'}}]:
+    self.wfile.write(('event: '+event['type']+'\ndata: '+json.dumps(event)+'\n\n').encode())
+server=ThreadingHTTPServer(('127.0.0.1',0),TestHandler)
+threading.Thread(target=server.serve_forever,daemon=True).start()
+base='http://127.0.0.1:'+str(server.server_port)+'/v1'
+with tempfile.TemporaryDirectory() as d:
+ home=Path(d); ch=home/'.codex'; ch.mkdir(); work=home/'empty';work.mkdir()
+ env={'HOME':d,'PATH':os.environ['PATH'],'CODEX_HOME':str(ch),'NO_PROXY':'127.0.0.1','LANG':'C.UTF-8'}
+ sp.run(['node',str(root/'run.mjs'),'setup','example',base+'/chat/completions'],env=env,cwd=work,check=True)
+ sp.run(['node',str(root/'run.mjs'),'preview',testprompt],env=env,cwd=work,check=True)
+ api_hits.clear()
+ shutil.copy(root/'generated/codex.json',ch/'hooks.json')
+ (ch/'config.toml').write_text(f'''project_doc_max_bytes = 0
+model = "local-test"
+model_provider = "local_dummy"
+[model_providers.local_dummy]
+name = "Loopback Testing Only"
+base_url = "{base}"
+wire_api = "responses"
+request_max_retries = 0
+stream_max_retries = 0
+supports_websockets = false
+[analytics]
+enabled = false
+''')
+ test=sp.run(['codex','exec','--skip-git-repo-check','--ephemeral','--sandbox','read-only','--dangerously-bypass-hook-trust',testprompt],env=env,cwd=work,input='',capture_output=True,text=True,timeout=22)
+ print('codex status',test.returncode,test.stdout[-150:],test.stderr[-800:])
+ print('observed calls', [p for p,_ in api_hits])
+ for path,obj in api_hits:
+  if path.endswith('/responses'):
+   content=json.dumps(obj['input'],ensure_ascii=False)
+   print('Original present?',testprompt in content,'annotation present?',result['intent'] in content,'annotation count',content.count('〔AI 意图解读，仅供参考〕'))
+   assert testprompt in content and result['intent'] in content and content.count('〔AI 意图解读，仅供参考〕')==1
+ assert test.returncode==0 and len([p for p,_ in api_hits if p.endswith('/chat/completions')])==1 and any(p.endswith('/responses') for p,_ in api_hits)
+server.shutdown()

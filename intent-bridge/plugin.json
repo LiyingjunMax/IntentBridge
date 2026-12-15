@@ -1,0 +1,6 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "intent-bridge",
+  "version": "0.3.0",
+  "description": "Add a short, non-binding interpretation of the user's request before the agent begins."
+}
