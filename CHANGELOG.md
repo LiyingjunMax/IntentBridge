@@ -1,5 +1,44 @@
 # Intent Bridge 变更记录（CHANGELOG）
 
+## [v0.3.1] - 2026-12-16
+
+围绕**远程 OpenAI 兼容 HTTPS 接口零聊天暴露安全配置**与 **A01–A20（40 会话）真实模型盲评一键接入**完成小版本升级。依据当前阶段产品决策，本阶段采用远程 OpenAI 兼容 HTTPS 接口直接在本机实跑 20 组对照盲评，**暂缓扩展新宿主**，优先完成真实模型盲评并定版 Codex 试用与默认开关策略。
+
+### 新增
+- **统一本机 `0600` 密钥文件与环境变量优先级解析**（`intent-bridge/scripts/core.mjs`、`scripts/diagnostics.mjs`）：
+  - 导出 `keyPath`（`join(dirname(configPath), 'api.key')`，随 `HOME`/`USERPROFILE` 自动隔离）、`resolveApiKey()`、`getApiKeySource()` 与 `isLocalEndpoint()`。
+  - `resolveApiKey()` 严格遵循 `process.env.INTENT_BRIDGE_KEY` > `~/.intent-bridge/api.key`（去除首尾空白）的优先级，解决 Codex 钩子子进程与盲评脚本在非登录 Shell 下读取远程密钥的痛点，且绝不将密钥写入 `config.json`、日志或输出。
+  - `core.mjs` 的 `interpret()`、`diagnostics.mjs` 的 `fetchAvailableModels()` 与 `diagnoseConnection()`、`run.mjs` 的 `setup` 模型列表探测统一采用 `await resolveApiKey()` 生成 `Authorization: Bearer <key>` 请求头。
+- **远程 HTTPS 安全交互/命令行配置与独立密钥管理**（`intent-bridge/run.mjs`、`scripts/console.mjs`）：
+  - **100% 保持本机配置交互流不变**：输入本机回环地址（`127.0.0.1`、`localhost`、`[::1]`）时，`allowRemote` 固定为 `false`，不追加任何额外提问，首次本机配置仍为两步问答零额外推理调用。
+  - **远程 HTTPS 配置保护**：严格拒绝非本机 `http://` 明文地址及带凭据/查询参数地址；交互模式对远程 `https://` 地址明确提示数据外发风险并需显式确认 `y`/`yes` 开启 `allowRemote: true`，若未设置 `INTENT_BRIDGE_KEY` 可顺带输入可选密钥（TTY 下静默不回显，先在内存用于 `/v1/models` 探测与连接诊断，仅在连接测试通过并保存配置时以 `0600` 原子写入 `api.key`；任意步 `/cancel` 或连接测试失败均逐字节保留旧配置与旧密钥）；命令行非交互模式支持 `node run.mjs setup <model> <https-endpoint> --allow-remote`。
+  - **独立密钥管理命令**：新增 `node run.mjs key [--clear|--status]` 与控制台 `/key`，支持在用户本机终端随时设置、更新、查询来源或删除 `~/.intent-bridge/api.key`（目录 `0700`、文件 `0600`），绝不回显密钥明文。
+  - **增强 `node run.mjs check`**：输出配置文件路径、当前模型、完整请求去向、`allowRemote` 远程开关、开启状态以及密钥来源状态（`环境变量 INTENT_BRIDGE_KEY` / `本机 api.key` / `未配置`，绝不打印密钥值）。
+- **盲评工具 `checks/ab-eval.mjs` 一键接入本机配置与中文建议报告**：
+  - 未显式传 `--translator-url` / `--translator-model` 时，自动读取 `~/.intent-bridge/config.json`（经 `validate()` 校验）与 `resolveApiKey()`；未传 `--agent-url` / `--agent-model` 时默认复用同一接口、模型与密钥（支持 `--agent-model <主执行模型ID>` 与 `AB_EVAL_AGENT_KEY` 覆盖）。
+  - 兼容主流远程 OpenAI 兼容接口：主执行请求默认使用 `role: 'developer'` 注入参考解读，若目标服务返回 HTTP 400/422 提示不支持 `developer` 角色，自动回退 `role: 'system'` 重试（亦支持 `--agent-note-role` 显式指定）。
+  - 支持 `node checks/ab-eval.mjs --limit 2 --out eval-results/pilot`（IB-08 试跑）与 `node checks/ab-eval.mjs --out eval-results/round1`（IB-09 全量 20 组 40 会话），生成：
+    1. `blind-sheet.md` / `blind-sheet.json`（左右随机打乱为「方案甲 / 方案乙」，完全隐藏开关状态与附加标记）；
+    2. `sessions-private.json`（仅本地留存真实开关映射、每次转译耗时、候选解读原文与状态，严禁含密钥）；
+    3. `metrics-preview.json`（客观调用与耗时统计：转译请求、附加、直通、语义拒绝、超时/异常、冷启动与热启动中位数）。
+  - 支持 `node checks/ab-eval.mjs --score <输出目录>` 一键配对揭盲并按《开发计划》第 5 节四大指标生成完整中文报告 `verdict-report.md`（《20 组开关对照盲评与 Codex 默认模式建议报告》）。
+  - `.gitignore` 新增 `eval-results/` 与 `api.key`，防止本地实跑对话或密钥文件被误提交。
+- **v0.3.1 自动化测试与干净发布包**：
+  - `intent-bridge/plugin.json` 更新至 `0.3.1`；在 `intent-bridge/bridge.test.mjs` 新增 3 组综合测试（累计 **55 项**），覆盖 `0600` `api.key` 读取与 `INTENT_BRIDGE_KEY` 优先级及零明文泄露断言、基于 `127.0.0.2` 真 TLS 服务的远程 HTTPS 交互/命令行配置及失败保底保留旧配置与旧密钥、以及 `ab-eval.mjs` 自动读取远程配置完成 `--limit 2` 试跑和 `--score <目录>` 揭盲报告闭环。
+  - 构建干净发布包 `releases/intent-bridge-v0.3.1.zip` 并从全新临时目录解压完成全套 5 项复测。
+
+### 版本测试对比
+| 测试项 | v0.3.0 | v0.3.1 |
+| --- | --- | --- |
+| `cd intent-bridge && node --test` | 52 / 52 通过 | **55 / 55 通过**（新增密钥管理、真 TLS 远程配置与一键盲评闭环 3 组） |
+| `node checks/semantic-cases.mjs` | 8 / 8 通过（退出码 0） | **8 / 8 通过（退出码 0）** |
+| `node checks/codex-e2e.mjs` | 6 / 6 真实 `codex-cli 0.177.4` 场景通过 | **6 / 6 真实 `codex-cli 0.177.4` 隔离场景通过（正常信任流程）** |
+| `node checks/ab-eval.mjs --self-test` | 通过 | **通过（含「方案甲/方案乙」盲评卷、`metrics-preview.json` 与 `verdict-report.md`）** |
+| `agy plugin validate intent-bridge` | 通过（Agent Plugins 1.1，`hooks 1`） | **通过（Agent Plugins 1.1，`hooks 1`）** |
+| `node run.mjs demo` | 通过 | **通过** |
+
+---
+
 ## [v0.3.0] - 2026-12-16
 
 围绕开发计划第三阶段 **IB-06、IB-07、IB-08、IB-09、IB-10** 及第 6 节多宿主离线加固，交付 Codex 项目级接入/停用/卸载向导、基于真实 `codex-cli 0.177.4` 正常信任流程的 6 场景端到端隔离验证、A01–A20 开关对照盲评工具链、核心语义校验精细化修正与多宿主边界全量回归。

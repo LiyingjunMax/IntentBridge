@@ -1,6 +1,6 @@
 # Intent Bridge · 提示词意图转译插件
 
-**当前版本：`v0.3.0`** · **运行环境：Node.js 22+（零外部依赖）**
+**当前版本：`v0.3.1`** · **运行环境：Node.js 22+（零外部依赖）**
 
 Intent Bridge 是一个面向 AI 编程与对话助手（Codex CLI、DeepSeek Harness、Claude Code、Gemini CLI、Antigravity App）的轻量级提示词意图转译插件。它在你按下发送后、主助手开始处理前，先用一个对话模型读一遍本轮口语化原话，补充一段**非约束性的意图解读、逐字摘录的限制条件与最多一个必要待核对问题**，帮助主助手减少误解与返工。
 
@@ -18,13 +18,14 @@ Intent Bridge 是一个面向 AI 编程与对话助手（Codex CLI、DeepSeek Ha
 
 ---
 
-## 版本演进与 v0.3.0 亮点
+## 版本演进与 v0.3.1 亮点
 
 | 版本 | 对应任务 | 核心交付 |
 | --- | --- | --- |
 | **v0.1.2** | IB-01～IB-02 | 解耦四层独立语义安全校验（`validateCandidate` / `formatNote`），拦截否定截断（R01）、咨询越权升级（R02）、对象-数值/单位错位（R03）与中文数值编造（R04） |
 | **v0.2.0** | IB-03～IB-05 | 加固 Windows `start.cmd`（UTF-8 无 BOM + CRLF + Node 22 检查）、5 类模型连接诊断（`test`/`diagnose`）、可取消且测试失败保底重配、`/paste` 多行整段单次提交与断连恢复 |
 | **v0.3.0** | IB-06～IB-10 & 多宿主加固 | **Codex 项目级接入向导**（Diff 预览、原始备份保护、幂等去重、不支持格式降级、`disable`/`enable`/`uninstall` 保留人工修改）；**真实 `codex-cli 0.177.4` 正常信任流程 6 场景隔离端到端验证**；**A01–A20（40 会话）开关对照盲评工具链**与核心语义校验精修；**DeepSeek Harness 7 类完整边界回归**与 Agent Plugins 1.1 清单只读校验通过 |
+| **v0.3.1** | 远程 HTTPS 安全配置 & 盲评一键接入 | **零聊天暴露的远程 HTTPS 配置与 `0600` 本机密钥文件**（`keyPath` + `resolveApiKey()`，`INTENT_BRIDGE_KEY` 优先于 `~/.intent-bridge/api.key`）；新增 `node run.mjs key [--clear]`、控制台 `/key`、交互/命令行远程 HTTPS 确认与失败保底保留旧配置及旧密钥、`check` 密钥来源状态（零明文）；升级 `checks/ab-eval.mjs` 自动读取本机配置与密钥一键实跑 IB-08（2 组）与 IB-09（20 组 40 会话），生成「方案甲 / 方案乙」盲评卷、`sessions-private.json`、`metrics-preview.json` 与 `--score <目录>` 中文建议报告 `verdict-report.md` |
 
 ---
 
@@ -33,16 +34,16 @@ Intent Bridge 是一个面向 AI 编程与对话助手（Codex CLI、DeepSeek Ha
 ```text
 .
 ├── README.md                        # 仓库总览（本文件）
-├── CHANGELOG.md                     # 版本变更记录（v0.1.1 → v0.3.0）
-├── PROGRESS.md                      # 开发进度、多宿主状态与验证边界跟踪
-├── .gitignore                       # 忽略本地配置、生成片段、日志与压缩包
+├── CHANGELOG.md                     # 版本变更记录（v0.1.1 → v0.3.1）
+├── PROGRESS.md                      # 开发进度、阶段决策与验证边界跟踪
+├── .gitignore                       # 忽略本地配置、密钥、生成片段、评测结果与压缩包
 ├── intent-bridge/                   # 插件可运行主体（零 npm 依赖，Node.js 22+）
-│   ├── README.md                    # 面向用户的中文使用、接入与一键回退指南
-│   ├── plugin.json                  # Agent Plugins 1.1 清单（v0.3.0）
+│   ├── README.md                    # 面向用户的中文使用、远程安全配置、接入与一键回退指南
+│   ├── plugin.json                  # Agent Plugins 1.1 清单（v0.3.1）
 │   ├── hooks.json                   # Agent Plugins 1.1 UserPromptSubmit 声明
-│   ├── run.mjs                      # CLI 主入口（chat/demo/setup/test/check/preview/prepare/codex）
+│   ├── run.mjs                      # CLI 主入口（chat/demo/setup/key/test/check/preview/prepare/codex）
 │   ├── start.cmd                    # Windows 双击入口（UTF-8 无 BOM + CRLF + 环境检查）
-│   ├── bridge.test.mjs              # 52 项离线自动化单测与多宿主回归测试
+│   ├── bridge.test.mjs              # 55 项离线自动化单测、真 TLS 远程配置与多宿主回归测试
 │   └── scripts/
 │       ├── core.mjs                 # 核心跳过、四层语义安全校验、格式化与转译调用
 │       ├── diagnostics.mjs          # Node 22 检查与 5 类模型连接诊断模块
@@ -82,8 +83,10 @@ node run.mjs demo
 #    Windows 用户可直接双击 intent-bridge/start.cmd
 node run.mjs chat
 
-# 3. 配置本机 OpenAI 兼容模型（如 Ollama），并执行连接与格式诊断
+# 3. 配置本机或远程 HTTPS OpenAI 兼容模型（远程密钥以 0600 单独保存在 ~/.intent-bridge/api.key）
 node run.mjs setup
+node run.mjs key --status
+node run.mjs check
 node run.mjs test
 node run.mjs preview "这个通行证后面太肝了，帮我看看，免费档别动，先别改表。"
 ```
@@ -110,10 +113,10 @@ node run.mjs codex uninstall --project /path/to/your-project
 
 ---
 
-## 自动化测试、真实 Codex 隔离验证与 A01–A20 盲评
+## 自动化测试、真实 Codex 隔离验证与 A01–A20 一键盲评
 
 ```sh
-# 1. 全量离线单测与多宿主回归测试（52 项）
+# 1. 全量离线单测、真 TLS 远程安全配置与多宿主回归测试（55 项）
 cd intent-bridge && node --test
 
 # 2. R01–R04 四对正反例独立语义检查（8 项）
@@ -125,21 +128,25 @@ node checks/codex-e2e.mjs
 # 4. A01–A20（40 会话）开关对照盲评工具离线闭环自测
 node checks/ab-eval.mjs --self-test
 
-# 5. （可选）接入真实本机/远端模型执行 IB-08 2 组试跑与 IB-09 全量 20 组盲评
-node checks/ab-eval.mjs \
-  --translator-url http://127.0.0.1:11434/v1/chat/completions --translator-model <转译模型> \
-  --agent-url http://127.0.0.1:11434/v1/chat/completions --agent-model <主助手模型> \
-  --limit 2 --out ./eval-pilot
+# 5. 一键读取本机 ~/.intent-bridge/config.json 与 api.key / INTENT_BRIDGE_KEY 执行真实模型盲评
+#    第一步（IB-08）：先试跑 2 组（4 会话）确认远程接口连通性与耗时
+node checks/ab-eval.mjs --limit 2 --out eval-results/pilot
+
+#    第二步（IB-09）：全量实跑 A01–A20 共 20 组（40 会话，可选 --agent-model 指定主执行模型）
+node checks/ab-eval.mjs --out eval-results/round1
+
+#    第三步：阅读 blind-sheet.md 并在 blind-sheet.json 完成盲评后，一键揭盲生成中文建议报告 verdict-report.md
+node checks/ab-eval.mjs --score eval-results/round1
 ```
 
 ### 验证范围边界（实事求是声明）
 
 | 验证维度 | 当前状态 | 说明 |
 | --- | --- | --- |
-| **离线/协议自动化（Linux，Node.js v24.22.3）** | **已全部通过** | `node --test` **52/52**、`semantic-cases.mjs` **8/8**、`ab-eval.mjs --self-test` 全链路、`agy plugin validate intent-bridge`（Agent Plugins 1.1，`hooks 1`）、`releases/intent-bridge-v0.3.0.zip` 干净目录解压 5 项全复测 |
+| **离线/协议自动化（Linux，Node.js v24.22.3）** | **已全部通过** | `node --test` **55/55**（含 `0600` `api.key` 密钥优先级与零明文、真 TLS 远程 HTTPS 交互/命令行配置与保底、`ab-eval.mjs` 自动读取配置试跑与揭盲报告闭环）、`semantic-cases.mjs` **8/8**、`ab-eval.mjs --self-test` 全链路、`agy plugin validate intent-bridge`（Agent Plugins 1.1，`hooks 1`）、`releases/intent-bridge-v0.3.1.zip` 干净目录解压 5 项全复测 |
 | **Linux + 真实 `codex-cli 0.177.4` + 回环模拟接口** | **已通过（6/6 场景）** | `checks/codex-e2e.mjs` 在中文空格隔离路径中走完正常双层信任流程（零 `--dangerously-bypass-hook-trust`），验证原文完整、单次附加、语义拒绝零附加、`#raw` 跳过、503 断连零阻断、停用与卸载保留第三方钩子 |
-| **真实大模型 A01–A20 盲评质量与延迟** | **待真实模型服务验收** | 本地未运行真实模型服务；在真实模型完成 40 会话盲评并满足第 5 节四大标准前，保持按需预览/显式项目接入的保守默认策略 |
-| **Windows 实机与其余宿主实机端到端** | **待对应实机环境验收** | Windows 双击 `start.cmd` 与 Windows 实机 Codex、DeepSeek Harness / Claude Code / Gemini CLI / Antigravity App 实机安装会话均保持待实机验证标记 |
+| **真实大模型 A01–A20 盲评质量与延迟** | **远程一键接入已就绪，待本机配置远程密钥后实跑** | 已按产品决策聚焦远程 OpenAI 兼容 HTTPS 接口实跑 40 会话盲评并暂缓扩展新宿主；在完成真实盲评并满足第 5 节四大标准前，保持按需预览/显式项目接入的保守默认策略 |
+| **Windows 实机与其余宿主实机端到端** | **暂缓/待对应实机环境验收** | 按当前阶段优先级，先完成真实模型盲评并定版 Codex 试用与默认开关策略，再推进 Windows 实机与其他宿主实机验收 |
 
 ---
 

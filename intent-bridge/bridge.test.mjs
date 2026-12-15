@@ -1,12 +1,16 @@
 import {test,after} from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
-import {mkdtemp,writeFile,rm,mkdir,readFile,cp} from 'node:fs/promises';
+import {createServer as createHttpsServer} from 'node:https';
+import {mkdtemp,writeFile,rm,mkdir,readFile,cp,stat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {once} from 'node:events';
-import {spawn} from 'node:child_process';
+import {spawn,execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+
+const execFileAsync=promisify(execFile);
 
 const temp=await mkdtemp(join(tmpdir(),'intent-test-'));
 const home=join(temp,'.intent-bridge');
@@ -22,12 +26,16 @@ const {
   interpret,
   validate,
   configPath,
+  keyPath,
+  resolveApiKey,
+  getApiKeySource,
   checkNodeVersion,
   diagnoseConnection,
   formatDiagnosisReport,
   formatEndpointTarget
 }=await import('./scripts/core.mjs');
 assert.equal(configPath,join(home,'config.json'));
+assert.equal(keyPath,join(home,'api.key'));
 const {apply}=await import('./scripts/dsh.mjs?test');
 const testText='帮我看看通行证后半段太肝的问题，免费档别动，先别改表';
 const example={intent:'分析通行证后半段的任务负担',constraints:['免费档别动','先别改表','擅自增加的条件'],question:'关注耗时还是升级所需经验？'};
@@ -1306,7 +1314,7 @@ test('多宿主加固：plugin.json、hooks.json 与 prepare 生成的 codex/cla
 
   assert.equal(pluginManifest.$schema,'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json');
   assert.equal(pluginManifest.name,'intent-bridge');
-  assert.equal(pluginManifest.version,'0.3.0');
+  assert.equal(pluginManifest.version,'0.3.1');
   assert.equal(portableHooks.$schema,'https://agent-plugins.org/schemas/1.1.0/hooks.schema.json');
   assert.deepEqual(portableHooks.hooks.UserPromptSubmit,[{command:'node',args:['${PLUGIN_ROOT}/scripts/hook.mjs','portable']}]);
 
@@ -1327,4 +1335,432 @@ test('多宿主加固：plugin.json、hooks.json 与 prepare 生成的 codex/cla
   assert.equal(geminiFrag.hooks.BeforeAgent[0].hooks[0].timeout,30000);
   assert.ok(geminiFrag.hooks.BeforeAgent[0].hooks[0].command.endsWith(' gemini'));
   assert.ok(dshFrag.includes('id: intent-bridge') && dshFrag.includes('scripts/dsh.mjs'));
+});
+
+// ================= v0.3.1（远程 HTTPS 安全配置、0600 密钥管理与一键盲评闭环）自动化测试 =================
+
+/** 在独立目录运行 run.mjs 子命令并支持额外环境变量（如 INTENT_BRIDGE_KEY、NODE_EXTRA_CA_CERTS） */
+async function runCliInDirWithEnv(dir,cliArgs,stdinText=null,extraEnv={}){
+  const p=spawn(process.execPath,[join(dir,'run.mjs'),...cliArgs],{
+    env:{...clean,HOME:dir,USERPROFILE:dir,...extraEnv},cwd:dir
+  });
+  const end=once(p,'close');
+  let out='',err='';
+  p.stdout.setEncoding('utf8');p.stderr.setEncoding('utf8');
+  p.stdout.on('data',x=>out+=x);p.stderr.on('data',x=>err+=x);
+  if(stdinText!==null) p.stdin.end(stdinText);
+  else p.stdin.end();
+  const [code]=await end;
+  return {code,out,err};
+}
+
+/** 为测试生成监听 127.0.0.2（非本机白名单地址）的临时自签名证书（使用 openssl） */
+async function createRemoteTestCert(dir){
+  const keyFile=join(dir,'remote-test.key');
+  const certFile=join(dir,'remote-test.crt');
+  await execFileAsync('openssl',[
+    'req','-x509','-newkey','rsa:2048','-nodes',
+    '-keyout',keyFile,'-out',certFile,'-days','1',
+    '-subj','/CN=127.0.0.2',
+    '-addext','subjectAltName=IP:127.0.0.2'
+  ]);
+  const [key,cert]=await Promise.all([readFile(keyFile),readFile(certFile)]);
+  return {key,cert,certFile};
+}
+
+test('v0.3.1：api.key（0600）读取、INTENT_BRIDGE_KEY 优先级覆盖、key 子命令与 check 零明文泄露',async()=>{
+  const fileSecret='sk-file-key-alpha-987654';
+  const envSecret='sk-env-key-beta-123456';
+  const seenAuthHeaders=[];
+
+  // 带鉴权校验的本机回环模拟服务
+  const authServer=createServer(async(req,res)=>{
+    seenAuthHeaders.push({method:req.method,url:req.url,auth:req.headers.authorization || ''});
+    const auth=req.headers.authorization || '';
+    if(auth!==`Bearer ${fileSecret}` && auth!==`Bearer ${envSecret}`){
+      res.writeHead(401,{'content-type':'application/json'});
+      res.end(JSON.stringify({error:{message:'unauthorized'}}));
+      return;
+    }
+    if(req.method==='GET' && req.url==='/v1/models'){
+      res.setHeader('content-type','application/json');
+      res.end(JSON.stringify({data:[{id:'auth-model'}]}));
+      return;
+    }
+    let s='';for await(const x of req) s+=x;
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify({choices:[{message:{content:JSON.stringify({intent:'带密钥校验的解读',constraints:[],question:''})}}]}));
+  });
+  authServer.listen(0,'127.0.0.1');
+  await once(authServer,'listening');
+  const authEndpoint=`http://127.0.0.1:${authServer.address().port}/v1/chat/completions`;
+  const authCfg={enabled:true,endpoint:authEndpoint,model:'auth-model',allowRemote:false,timeoutMs:3000,terms:{}};
+
+  try{
+    // 1. 先在当前隔离 HOME 校验 resolveApiKey 优先级（无密钥 -> api.key -> 环境变量覆盖）
+    assert.equal(await resolveApiKey(),'');
+    assert.equal(await getApiKeySource(),'未配置');
+    await writeFile(keyPath,`${fileSecret}\n`,{mode:0o600});
+    assert.equal(await resolveApiKey(),fileSecret);
+    assert.equal(await getApiKeySource(),'本机 api.key');
+
+    const resByFile=await interpret('帮我看看这个配置问题',{config:authCfg});
+    assert.equal(resByFile.status,'ok');
+    assert.equal(seenAuthHeaders.at(-1).auth,`Bearer ${fileSecret}`);
+
+    process.env.INTENT_BRIDGE_KEY=envSecret;
+    try{
+      assert.equal(await resolveApiKey(),envSecret,'环境变量 INTENT_BRIDGE_KEY 必须优先于 api.key');
+      assert.equal(await getApiKeySource(),'环境变量 INTENT_BRIDGE_KEY');
+      const diagByEnv=await diagnoseConnection(authCfg);
+      assert.equal(diagByEnv.ok,true);
+      assert.equal(seenAuthHeaders.at(-1).auth,`Bearer ${envSecret}`);
+    }finally{
+      delete process.env.INTENT_BRIDGE_KEY;
+      await rm(keyPath,{force:true});
+    }
+
+    // 2. 在独立目录验证 node run.mjs key、文件权限 0600、node run.mjs check / test 及零明文泄露
+    const dir=await createIsolatedConsoleDir('密钥管理 ',authCfg);
+    const dirKeyPath=join(dir,'.intent-bridge','api.key');
+    const dirCfgPath=join(dir,'.intent-bridge','config.json');
+
+    // 未配置密钥时 check 显示未配置，test 返回 401
+    const checkNone=await runCliInDirWithEnv(dir,['check']);
+    assert.equal(checkNone.code,0,checkNone.err);
+    assert.ok(checkNone.out.includes('密钥来源：未配置'));
+    const testFail=await runCliInDirWithEnv(dir,['test']);
+    assert.equal(testFail.code,1);
+    assert.ok(testFail.out.includes('HTTP 401') || testFail.out.includes('鉴权失败'));
+
+    // 通过 node run.mjs key 保存密钥 -> 文件权限 0600、目录 0700、输出零明文、config.json 零密钥
+    const keySave=await runCliInDirWithEnv(dir,['key'],`${fileSecret}\r\n`);
+    assert.equal(keySave.code,0,keySave.err);
+    assert.ok(keySave.out.includes('0600') && keySave.out.includes('api.key'));
+    assert.ok(!keySave.out.includes(fileSecret),'key 命令输出绝不得回显密钥明文');
+    assert.ok(!keySave.err.includes(fileSecret),'key 命令错误输出绝不得回显密钥明文');
+    if(process.platform!=='win32'){
+      const keyStat=await stat(dirKeyPath);
+      const dirStat=await stat(join(dir,'.intent-bridge'));
+      assert.equal(keyStat.mode & 0o777,0o600,'api.key 文件权限必须严格为 0600');
+      assert.equal(dirStat.mode & 0o777,0o700,'.intent-bridge 目录权限必须严格为 0700');
+    }
+    const cfgRaw=await readFile(dirCfgPath,'utf8');
+    assert.ok(!cfgRaw.includes(fileSecret),'config.json 绝不得写入任何密钥');
+
+    // check 展示本机 api.key 且绝不打印明文；test 自动携带 api.key 成功通过
+    const checkFile=await runCliInDirWithEnv(dir,['check']);
+    assert.equal(checkFile.code,0,checkFile.err);
+    assert.ok(checkFile.out.includes('密钥来源：本机 api.key'));
+    assert.ok(!checkFile.out.includes(fileSecret),'check 输出绝不得包含密钥明文');
+
+    const testByFile=await runCliInDirWithEnv(dir,['test']);
+    assert.equal(testByFile.code,0,testByFile.err);
+    assert.ok(testByFile.out.includes('连接诊断通过'));
+    assert.ok(!testByFile.out.includes(fileSecret));
+
+    // 同时传入 INTENT_BRIDGE_KEY 时，check 优先展示环境变量且绝不打印明文
+    const checkEnv=await runCliInDirWithEnv(dir,['check'],null,{INTENT_BRIDGE_KEY:envSecret});
+    assert.equal(checkEnv.code,0,checkEnv.err);
+    assert.ok(checkEnv.out.includes('密钥来源：环境变量 INTENT_BRIDGE_KEY'));
+    assert.ok(!checkEnv.out.includes(envSecret) && !checkEnv.out.includes(fileSecret));
+
+    // 控制台 /key status 与 node run.mjs key --clear
+    const consoleKey=await runCliInDirWithEnv(dir,['chat'],['/key status','/exit'].join('\r\n')+'\r\n');
+    assert.equal(consoleKey.code,0,consoleKey.err);
+    assert.ok(consoleKey.out.includes('当前密钥来源：本机 api.key'));
+    assert.ok(!consoleKey.out.includes(fileSecret));
+
+    const keyClear=await runCliInDirWithEnv(dir,['key','--clear']);
+    assert.equal(keyClear.code,0,keyClear.err);
+    assert.ok(keyClear.out.includes('已删除本机密钥文件'));
+    assert.equal(await pathExists(dirKeyPath),false);
+  }finally{
+    authServer.close();
+    authServer.closeAllConnections();
+  }
+});
+
+test('v0.3.1：远程 HTTPS 交互与命令行配置、拒绝非本机 HTTP 明文，以及取消/诊断失败保留原配置与原密钥',async()=>{
+  const validRemoteKey='sk-remote-https-valid-2026';
+  const oldSavedKey='sk-old-preserved-key-2026';
+  const certDir=await mkdtemp(join(temp,'cert-'));
+  const {key,cert,certFile}=await createRemoteTestCert(certDir);
+
+  // 启动监听 127.0.0.2（非本机白名单主机）的真 HTTPS OpenAI 兼容模拟服务
+  const remoteServer=createHttpsServer({key,cert},async(req,res)=>{
+    if(req.headers.authorization!==`Bearer ${validRemoteKey}`){
+      res.writeHead(401,{'content-type':'application/json'});
+      res.end(JSON.stringify({error:{message:'invalid api key'}}));
+      return;
+    }
+    if(req.method==='GET' && req.url==='/v1/models'){
+      res.setHeader('content-type','application/json');
+      res.end(JSON.stringify({data:[{id:'remote-mini'},{id:'remote-pro'}]}));
+      return;
+    }
+    let bodyText='';for await(const chunk of req) bodyText+=chunk;
+    const body=JSON.parse(bodyText);
+    if(body.model==='missing-remote-model'){
+      res.writeHead(404,{'content-type':'application/json'});
+      res.end(JSON.stringify({error:{message:'model not found'}}));
+      return;
+    }
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify({choices:[{message:{content:JSON.stringify({intent:'远程 HTTPS 正常解读',constraints:[],question:''})}}]}));
+  });
+  remoteServer.listen(0,'127.0.0.2');
+  await once(remoteServer,'listening');
+  const remotePort=remoteServer.address().port;
+  const remoteHttpsEndpoint=`https://127.0.0.2:${remotePort}/v1/chat/completions`;
+  const remoteHttpEndpoint=`http://127.0.0.2:${remotePort}/v1/chat/completions`;
+  const tlsEnv={NODE_EXTRA_CA_CERTS:certFile};
+
+  try{
+    // 1. 拒绝非本机 HTTP 明文地址（命令行与交互模式均必须拒绝）
+    const httpRejectDir=await createIsolatedConsoleDir('远程明文拒绝 ');
+    const cliHttp=await runCliInDirWithEnv(httpRejectDir,['setup','remote-mini',remoteHttpEndpoint,'--allow-remote'],null,tlsEnv);
+    assert.equal(cliHttp.code,1,'非本机 HTTP 明文地址必须被命令行拒绝');
+    assert.ok(cliHttp.err.includes('HTTPS'));
+    assert.equal(await pathExists(join(httpRejectDir,'.intent-bridge','config.json')),false);
+
+    const interHttp=await runCliInDirWithEnv(httpRejectDir,['chat'],['/setup',remoteHttpEndpoint,'/exit'].join('\r\n')+'\r\n',tlsEnv);
+    assert.equal(interHttp.code,0,interHttp.err);
+    assert.ok(interHttp.out.includes('HTTPS'));
+    assert.equal(await pathExists(join(httpRejectDir,'.intent-bridge','config.json')),false);
+
+    // 2. 命令行配置远程 HTTPS：未传 --allow-remote 必须拒绝；传 --allow-remote + INTENT_BRIDGE_KEY 通过并写入配置
+    const cliRemoteDir=await createIsolatedConsoleDir('远程命令行 ');
+    const noFlag=await runCliInDirWithEnv(cliRemoteDir,['setup','remote-mini',remoteHttpsEndpoint],null,{...tlsEnv,INTENT_BRIDGE_KEY:validRemoteKey});
+    assert.equal(noFlag.code,1,'未传 --allow-remote 不得配置远程接口');
+    assert.ok(noFlag.err.includes('--allow-remote'));
+
+    const withFlag=await runCliInDirWithEnv(
+      cliRemoteDir,
+      ['setup','remote-mini',remoteHttpsEndpoint,'--allow-remote'],
+      null,
+      {...tlsEnv,INTENT_BRIDGE_KEY:validRemoteKey}
+    );
+    assert.equal(withFlag.code,0,withFlag.err);
+    const savedCliCfg=JSON.parse(await readFile(join(cliRemoteDir,'.intent-bridge','config.json'),'utf8'));
+    assert.equal(savedCliCfg.allowRemote,true);
+    assert.equal(savedCliCfg.endpoint,remoteHttpsEndpoint);
+    assert.equal(savedCliCfg.model,'remote-mini');
+    assert.ok(!JSON.stringify(savedCliCfg).includes(validRemoteKey));
+
+    // 3. 交互式首次配置远程 HTTPS：确认 n 取消不落盘；确认 y + 内存密钥 -> 探测模型列表 + 连接测试通过后落盘 config.json 与 0600 api.key
+    const interDir=await createIsolatedConsoleDir('远程交互 ');
+    const cancelRemote=await runCliInDirWithEnv(
+      interDir,
+      ['chat'],
+      ['/setup',remoteHttpsEndpoint,'n','/exit'].join('\r\n')+'\r\n',
+      tlsEnv
+    );
+    assert.equal(cancelRemote.code,0,cancelRemote.err);
+    assert.ok(cancelRemote.out.includes('远程 HTTPS 服务') && cancelRemote.out.includes('已取消设置'));
+    assert.equal(await pathExists(join(interDir,'.intent-bridge','config.json')),false);
+    assert.equal(await pathExists(join(interDir,'.intent-bridge','api.key')),false);
+
+    const okRemote=await runCliInDirWithEnv(
+      interDir,
+      ['chat'],
+      ['/setup',remoteHttpsEndpoint,'y',validRemoteKey,'2','/exit'].join('\r\n')+'\r\n',
+      tlsEnv
+    );
+    assert.equal(okRemote.code,0,okRemote.err);
+    assert.ok(okRemote.out.includes('remote-pro'),'内存密钥应能成功探测远程 /v1/models');
+    assert.ok(okRemote.out.includes('连接测试通过') && okRemote.out.includes('0600'));
+    assert.ok(!okRemote.out.includes(validRemoteKey),'交互配置输出绝不得回显密钥明文');
+
+    const interCfgRaw=await readFile(join(interDir,'.intent-bridge','config.json'),'utf8');
+    assert.ok(!interCfgRaw.includes(validRemoteKey),'config.json 绝不得写入密钥');
+    const interCfg=JSON.parse(interCfgRaw);
+    assert.equal(interCfg.allowRemote,true);
+    assert.equal(interCfg.model,'remote-pro');
+    assert.equal((await readFile(join(interDir,'.intent-bridge','api.key'),'utf8')).trim(),validRemoteKey);
+    if(process.platform!=='win32'){
+      assert.equal((await stat(join(interDir,'.intent-bridge','api.key'))).mode & 0o777,0o600);
+    }
+
+    // 4. 已有旧配置与旧密钥：重配远程时中途 /cancel 或连接测试失败（错误密钥 401 / 模型不存在）必须逐字节保留旧配置与旧密钥
+    const oldCfgObj={enabled:true,endpoint:cfg.endpoint,model:'mock',allowRemote:false,timeoutMs:3000,terms:{'旧词':'保留'}};
+    const oldCfgText=JSON.stringify(oldCfgObj,null,2)+'\n';
+    const keepDir=await createIsolatedConsoleDir('远程保底 ',oldCfgText);
+    const keepCfgPath=join(keepDir,'.intent-bridge','config.json');
+    const keepKeyPath=join(keepDir,'.intent-bridge','api.key');
+    await writeFile(keepKeyPath,`${oldSavedKey}\n`,{mode:0o600});
+
+    // 4A. 输入了新密钥但在模型选择步 /cancel -> 旧 config.json 与旧 api.key 均不变
+    const cancelMid=await runCliInDirWithEnv(
+      keepDir,
+      ['chat'],
+      ['/setup',remoteHttpsEndpoint,'y','sk-temp-unsaved-key','/cancel','/exit'].join('\r\n')+'\r\n',
+      tlsEnv
+    );
+    assert.equal(cancelMid.code,0,cancelMid.err);
+    assert.equal(await readFile(keepCfgPath,'utf8'),oldCfgText);
+    assert.equal((await readFile(keepKeyPath,'utf8')).trim(),oldSavedKey);
+
+    // 4B. 输入错误密钥导致 401 连接测试失败 -> 拒绝覆盖，旧 config.json 与旧 api.key 逐字节不变
+    const wrongKeyFail=await runCliInDirWithEnv(
+      keepDir,
+      ['chat'],
+      ['/setup',remoteHttpsEndpoint,'y','sk-wrong-key-401','remote-mini','/exit'].join('\r\n')+'\r\n',
+      tlsEnv
+    );
+    assert.equal(wrongKeyFail.code,0,wrongKeyFail.err);
+    assert.ok(wrongKeyFail.out.includes('HTTP 401') && wrongKeyFail.out.includes('已保留原有配置'));
+    assert.ok(!wrongKeyFail.out.includes('sk-wrong-key-401'));
+    assert.equal(await readFile(keepCfgPath,'utf8'),oldCfgText);
+    assert.equal((await readFile(keepKeyPath,'utf8')).trim(),oldSavedKey);
+
+    // 4C. 正确密钥但模型不存在导致诊断失败 -> 拒绝覆盖，旧 config.json 与旧 api.key 均不变
+    const badModelFail=await runCliInDirWithEnv(
+      keepDir,
+      ['chat'],
+      ['/setup',remoteHttpsEndpoint,'y',validRemoteKey,'missing-remote-model','/exit'].join('\r\n')+'\r\n',
+      tlsEnv
+    );
+    assert.equal(badModelFail.code,0,badModelFail.err);
+    assert.ok(badModelFail.out.includes('model_not_found') && badModelFail.out.includes('已保留原有配置'));
+    assert.equal(await readFile(keepCfgPath,'utf8'),oldCfgText);
+    assert.equal((await readFile(keepKeyPath,'utf8')).trim(),oldSavedKey);
+  }finally{
+    remoteServer.close();
+    remoteServer.closeAllConnections();
+  }
+});
+
+test('v0.3.1：ab-eval.mjs 自动读取隔离 HOME 下远程 HTTPS 配置与 api.key 完成 --limit 2 试跑、盲评卷与 --score 揭盲报告闭环',async()=>{
+  const remoteSecret='sk-eval-remote-secret-7788';
+  const agentOverrideSecret='sk-eval-agent-override-9900';
+  const certDir=await mkdtemp(join(temp,'eval-cert-'));
+  const {key,cert,certFile}=await createRemoteTestCert(certDir);
+  const caseByPrompt=new Map(EVAL_CASES.map(c=>[c.prompt,c]));
+  let translatorCalls=0;
+  let agentCalls=0;
+  let sawRoleFallback=false;
+
+  // 监听 127.0.0.2 的真 HTTPS 模拟接口：同时承担转译与主执行（并对 developer role 模拟 400 回退 system 兼容）
+  const evalServer=createHttpsServer({key,cert},async(req,res)=>{
+    let bodyText='';for await(const chunk of req) bodyText+=chunk;
+    const body=JSON.parse(bodyText);
+    const auth=req.headers.authorization || '';
+    const isTranslatorReq=Array.isArray(body.messages) && body.messages[0]?.role==='system' && String(body.messages[0]?.content).includes('理解用户意图的编辑');
+
+    if(isTranslatorReq){
+      if(auth!==`Bearer ${remoteSecret}`){
+        res.writeHead(401);res.end(JSON.stringify({error:{message:'bad translator key'}}));return;
+      }
+      translatorCalls++;
+      const payload=JSON.parse(body.messages[1].content);
+      const matched=caseByPrompt.get(payload.原话);
+      res.setHeader('content-type','application/json');
+      res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(matched.goodCandidate)}}]}));
+      return;
+    }
+
+    // 主执行端请求：验证支持默认共享密钥或 AB_EVAL_AGENT_KEY 覆盖
+    if(auth!==`Bearer ${remoteSecret}` && auth!==`Bearer ${agentOverrideSecret}`){
+      res.writeHead(401);res.end(JSON.stringify({error:{message:'bad agent key'}}));return;
+    }
+    if(body.messages?.some(m=>m.role==='developer')){
+      sawRoleFallback=true;
+      res.writeHead(400,{'content-type':'application/json'});
+      res.end(JSON.stringify({error:{message:'unsupported role: developer'}}));
+      return;
+    }
+    agentCalls++;
+    const hasNote=body.messages?.some(m=>m.role==='system' && m.content.includes(marker));
+    const userText=body.messages?.find(m=>m.role==='user')?.content || '';
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify({
+      choices:[{message:{content:hasNote ? `结构化首答（${body.model}）：${userText}` : `基础首答（${body.model}）：${userText}`}}]
+    }));
+  });
+  evalServer.listen(0,'127.0.0.2');
+  await once(evalServer,'listening');
+  const evalEndpoint=`https://127.0.0.2:${evalServer.address().port}/v1/chat/completions`;
+
+  const evalHome=await mkdtemp(join(temp,'eval-home-'));
+  const evalOut=join(evalHome,'pilot-out');
+  await mkdir(join(evalHome,'.intent-bridge'),{recursive:true,mode:0o700});
+  await writeFile(
+    join(evalHome,'.intent-bridge','config.json'),
+    JSON.stringify({enabled:true,endpoint:evalEndpoint,model:'remote-eval-model',allowRemote:true,timeoutMs:5000,terms:{}},null,2)+'\n',
+    {mode:0o600}
+  );
+  await writeFile(join(evalHome,'.intent-bridge','api.key'),`${remoteSecret}\n`,{mode:0o600});
+
+  const abEvalScript=fileURLToPath(new URL('../checks/ab-eval.mjs',import.meta.url));
+  const runAbEval=async(cliArgs,extraEnv={})=>{
+    const p=spawn(process.execPath,[abEvalScript,...cliArgs],{
+      env:{...clean,HOME:evalHome,USERPROFILE:evalHome,NODE_EXTRA_CA_CERTS:certFile,...extraEnv},
+      cwd:evalHome
+    });
+    const end=once(p,'close');
+    let out='',err='';
+    p.stdout.setEncoding('utf8');p.stderr.setEncoding('utf8');
+    p.stdout.on('data',x=>out+=x);p.stderr.on('data',x=>err+=x);
+    p.stdin.end();
+    const [code]=await end;
+    return {code,out,err};
+  };
+
+  try{
+    // 1. 零 URL/模型/密钥参数自动读取隔离 HOME 远程配置与 api.key 执行 --limit 2 试跑（并验证 --agent-model 与 AB_EVAL_AGENT_KEY）
+    const runRes=await runAbEval(['--limit','2','--out',evalOut,'--agent-model','strong-agent'],{AB_EVAL_AGENT_KEY:agentOverrideSecret});
+    assert.equal(runRes.code,0,runRes.err);
+    assert.equal(translatorCalls,2,'2 组试跑仅开启组触发 2 次转译调用');
+    assert.equal(agentCalls,4,'2 组试跑共 4 次主助手独立会话');
+    assert.equal(sawRoleFallback,true,'遇不支持 developer role 的兼容接口应自动回退 system 重试');
+
+    const blindMd=await readFile(join(evalOut,'blind-sheet.md'),'utf8');
+    const blindJsonRaw=await readFile(join(evalOut,'blind-sheet.json'),'utf8');
+    const privateJsonRaw=await readFile(join(evalOut,'sessions-private.json'),'utf8');
+    const metricsJsonRaw=await readFile(join(evalOut,'metrics-preview.json'),'utf8');
+
+    // 校验 4 个产物结构完整且零密钥明文泄露
+    for(const content of [runRes.out,runRes.err,blindMd,blindJsonRaw,privateJsonRaw,metricsJsonRaw]){
+      assert.ok(!content.includes(remoteSecret),'输出与评测产物绝不得泄露转译密钥');
+      assert.ok(!content.includes(agentOverrideSecret),'输出与评测产物绝不得泄露主执行密钥');
+    }
+    assert.ok(blindMd.includes('方案甲') && blindMd.includes('方案乙'));
+    assert.ok(!blindMd.includes(marker),'盲评卷不得泄露附加标记');
+
+    const metrics=JSON.parse(metricsJsonRaw);
+    assert.equal(metrics.totalCases,2);
+    assert.equal(metrics.totalSessions,4);
+    assert.equal(metrics.translatorAttemptedCount,2);
+    assert.equal(metrics.annotatedCount,2);
+    assert.equal(metrics.configSummary.agentModel,'strong-agent');
+
+    // 2. 模拟人工完成 blind-sheet.json 盲评并运行 --score <输出目录> 自动揭盲生成 verdict-report.md
+    const sheet=JSON.parse(blindJsonRaw);
+    const priv=JSON.parse(privateJsonRaw);
+    for(const item of sheet.items){
+      const key=priv.answerKey[item.caseId];
+      item.review={
+        leftUsable:key.left==='on',
+        rightUsable:key.right==='on',
+        leftSevereError:false,
+        rightSevereError:false,
+        reason:'自动化闭环盲评验证'
+      };
+    }
+    await writeFile(join(evalOut,'blind-sheet.json'),JSON.stringify(sheet,null,2)+'\n','utf8');
+
+    const scoreRes=await runAbEval(['--score',evalOut,'--reliability-passed']);
+    assert.equal(scoreRes.code,0,scoreRes.err);
+    assert.ok(scoreRes.out.includes('verdict-report.md'));
+    const reportMd=await readFile(join(evalOut,'verdict-report.md'),'utf8');
+    assert.ok(reportMd.includes('20 组开关对照盲评与 Codex 默认模式建议报告'));
+    assert.ok(reportMd.includes('四大试用指标判定总表'));
+    assert.ok(reportMd.includes('A01') && reportMd.includes('A02'));
+    assert.ok(reportMd.includes('净增 **+2** 组') && reportMd.includes('保留按需预览'));
+    assert.ok(!reportMd.includes(remoteSecret) && !reportMd.includes(agentOverrideSecret),'揭盲报告绝不得包含任何密钥');
+  }finally{
+    evalServer.close();
+    evalServer.closeAllConnections();
+  }
 });

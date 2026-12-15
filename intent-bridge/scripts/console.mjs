@@ -10,23 +10,39 @@
  */
 
 import {createInterface} from 'node:readline/promises';
+import {Writable} from 'node:stream';
 import {configPath, readConfig, validate, interpret, skip} from './core.mjs';
 import {formatEndpointTarget, diagnoseConnection, formatDiagnosisReport} from './diagnostics.mjs';
 
-export async function chat({setup, prepare, info, codex, offline = false}) {
-  const rl = createInterface({input: process.stdin, output: process.stdout, crlfDelay: Infinity, historySize: 0});
+export async function chat({setup, prepare, info, codex, key, offline = false}) {
+  // 真实 TTY 下读取密钥时静音回显，防止密钥明文出现在终端屏幕上
+  let muteOutput = false;
+  const controlledOutput = new Writable({
+    write(chunk, encoding, callback) {
+      if (!muteOutput) process.stdout.write(chunk, encoding);
+      callback();
+    }
+  });
+  const rl = createInterface({input: process.stdin, output: controlledOutput, crlfDelay: Infinity, historySize: 0});
   const lines = rl[Symbol.asyncIterator]();
 
-  /** 读取原始一行（保留多行草稿内部的缩进与空格） */
-  async function readRawLine(title) {
+  /** 读取原始一行（保留多行草稿内部的缩进与空格；secret=true 时在 TTY 下隐藏输入回显） */
+  async function readRawLine(title, {secret = false} = {}) {
     process.stdout.write(title);
-    const line = await lines.next();
-    return line.done ? null : line.value;
+    const shouldMute = Boolean(secret && process.stdin.isTTY && process.stdout.isTTY);
+    if (shouldMute) muteOutput = true;
+    try {
+      const line = await lines.next();
+      if (shouldMute) process.stdout.write('\n');
+      return line.done ? null : line.value;
+    } finally {
+      muteOutput = false;
+    }
   }
 
   /** 读取并去除首尾空白的一行（用于单行指令与配置问答） */
-  async function ask(title) {
-    const line = await readRawLine(title);
+  async function ask(title, options = {}) {
+    const line = await readRawLine(title, options);
     return line === null ? null : line.trim();
   }
 
@@ -63,7 +79,7 @@ export async function chat({setup, prepare, info, codex, offline = false}) {
     console.log(
       '单行输入：直接打字或粘贴一行中文，回车提交，无需加引号。\n' +
       '多行提交：输入 /paste（或 /multi、"""、<<<）进入多行粘贴模式，连续输入后单独一行输入 /send 整段提交，输入 /cancel 放弃草稿。\n' +
-      '常用命令：/setup 配置或重配模型   /test 诊断连接   /codex Codex 项目接入向导   /ai 读取已有配置   /manual 手动模式   /help 帮助   /exit 退出'
+      '常用命令：/setup 配置或重配模型   /key 管理远程密钥   /test 诊断连接   /codex Codex 项目接入向导   /ai 读取已有配置   /manual 手动模式   /help 帮助   /exit 退出'
     );
   }
 
@@ -187,10 +203,28 @@ export async function chat({setup, prepare, info, codex, offline = false}) {
         continue;
       }
 
+      if (raw === '/key' || raw.startsWith('/key ')) {
+        if (typeof key !== 'function') {
+          console.log('当前入口未启用密钥管理，请在命令行运行 node run.mjs key [--clear]。');
+          continue;
+        }
+        const keyTokens = raw.slice('/key'.length).trim().split(/\s+/).filter(Boolean);
+        try {
+          await key(keyTokens, async (prompt, opts) => {
+            const line = await ask(prompt, opts);
+            if (line === null || line === '/exit') return null;
+            return line;
+          });
+        } catch (e) {
+          console.log('密钥操作未完成：' + e.message);
+        }
+        continue;
+      }
+
       if (raw === '/setup') {
         try {
-          const res = await setup(async prompt => {
-            const line = await ask(prompt);
+          const res = await setup(async (prompt, opts) => {
+            const line = await ask(prompt, opts);
             if (line === null || line === '/exit') return null;
             return line;
           });

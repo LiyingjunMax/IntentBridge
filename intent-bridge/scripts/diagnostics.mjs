@@ -14,7 +14,7 @@
  * 4. 面向控制台与命令行的中文诊断报告渲染（formatDiagnosisReport）
  */
 
-import {validate} from './core.mjs';
+import {validate, resolveApiKey} from './core.mjs';
 
 /** 支持的最低 Node.js 主版本号 */
 export const MIN_NODE_MAJOR = 22;
@@ -104,7 +104,12 @@ export async function fetchAvailableModels(endpointUrl, options = {}) {
   const modelsUrl = new URL(endpointUrl.href);
   modelsUrl.pathname = modelsUrl.pathname.replace(/chat\/completions$/, 'models');
   const headers = {};
-  if (options.headers?.Authorization) headers.Authorization = options.headers.Authorization;
+  if (options.headers?.Authorization) {
+    headers.Authorization = options.headers.Authorization;
+  } else {
+    const apiKey = typeof options.apiKey === 'string' ? options.apiKey.trim() : await resolveApiKey();
+    if (apiKey) headers.Authorization = 'Bearer ' + apiKey;
+  }
   const timeoutMs = Math.min(Number(options.timeoutMs) || 1800, 1800);
   const clock = AbortSignal.timeout(timeoutMs);
   const signal = options.signal ? AbortSignal.any([options.signal, clock]) : clock;
@@ -184,8 +189,9 @@ export async function diagnoseConnection(cfg, options = {}) {
 
   const target = formatEndpointTarget(endpoint);
   const headers = {'Content-Type': 'application/json'};
-  if (process.env.INTENT_BRIDGE_KEY) {
-    headers.Authorization = 'Bearer ' + process.env.INTENT_BRIDGE_KEY;
+  const apiKey = typeof options.apiKey === 'string' ? options.apiKey.trim() : await resolveApiKey();
+  if (apiKey) {
+    headers.Authorization = 'Bearer ' + apiKey;
   }
 
   const clock = AbortSignal.timeout(cfg.timeoutMs);
@@ -254,7 +260,7 @@ export async function diagnoseConnection(cfg, options = {}) {
           elapsedMs,
           httpStatus: response.status,
           message: `接口鉴权失败（HTTP ${response.status}），请求去向：${target}。`,
-          suggestion: '如目标服务需要密钥，请在启动环境中设置 INTENT_BRIDGE_KEY 后重试。'
+          suggestion: '如目标服务需要密钥，请设置环境变量 INTENT_BRIDGE_KEY，或运行 node run.mjs key 安全保存本机密钥（~/.intent-bridge/api.key）后重试。'
         };
       }
 
@@ -381,7 +387,7 @@ export async function diagnoseConnection(cfg, options = {}) {
       target,
       elapsedMs,
       message: `无法连接转译服务（请求去向：${target}）。`,
-      suggestion: '请确认本机模型服务已启动，且接口地址、端口和证书配置正确。'
+      suggestion: '请确认模型服务已启动，且接口地址、端口、网络连通性和 HTTPS 证书配置正确。'
     };
   }
 }

@@ -1,4 +1,4 @@
-# Intent Bridge · 提示词意图转译插件 0.3.0
+# Intent Bridge · 提示词意图转译插件 0.3.1
 
 在你按发送后、主助手开始处理前，先让另一个对话模型读一遍本轮原话。它可以补充一句意图解读、逐字摘录的限制，以及一个需要核对的问题。原话始终保留。主助手结合已有对话自行判断是否要追问。
 
@@ -17,10 +17,11 @@
   - 默认支持单行直接回车提交。
   - 若需一次粘贴多行中文并只发起一次转译请求，可先输入 `/paste`（或 `/multi`、`"""`、`<<<`）进入多行输入模式，连续粘贴多行内容（可含空行）后，单独一行输入 `/send`（`"""` / `<<<` 块亦支持对应结束符 `"""` / `>>>`）整段合并提交；输入 `/cancel` 可放弃草稿且不发起请求。
 - **配置与连接诊断**：
-  - 控制台内输入 `/setup` 可首次配置或**可取消地重新配置**本机模型（任意步骤输入 `/cancel` 取消并保留原配置）。已有配置重配时，新配置必须通过连接诊断测试才会覆盖保存，测试失败自动完整保留旧配置。
-  - 控制台内输入 `/test`（或 `/check`）可一键诊断当前连接，精确区分「无服务」「模型不存在（附带可用模型列表）」「超时」「返回格式错误」与「连接正常」。
+  - 控制台内输入 `/setup` 可首次配置或**可取消地重新配置**本机模型或远程 HTTPS 接口（任意步骤输入 `/cancel` 取消并保留原配置）。配置远程 HTTPS 接口时会提示数据外发风险、要求显式确认 `allowRemote: true`，并可顺带以 `0600` 权限将可选密钥保存至 `~/.intent-bridge/api.key`（不写入 `config.json`）。已有配置重配或首次配置远程接口时，新配置必须通过连接诊断测试才会覆盖保存，测试失败自动完整保留旧配置与旧密钥。
+  - 控制台内输入 `/key`（或 `/key --clear`、`/key status`）可随时安全设置、查看来源状态或清除本机 `0600` 密钥文件，全程绝不回显明文。
+  - 控制台内输入 `/test`（或 `/check`）可一键诊断当前连接，精确区分「无服务」「模型不存在（附带可用模型列表）」「超时」「返回格式错误」「鉴权失败」与「连接正常」。
   - 模型服务中途断开或超时时，控制台不会崩溃或退出，可直接重试、输入 `/test` 排查，或输入 `/manual` 立即切回手动模式继续工作。
-- **常用命令**：`/paste` 多行粘贴  `/send` 整段提交  `/setup` 配置或重配  `/test` 诊断连接  `/codex` Codex 项目接入向导  `/manual` 切回手动  `/ai` 读取配置  `/help` 查看帮助  `/exit` 退出。
+- **常用命令**：`/paste` 多行粘贴  `/send` 整段提交  `/setup` 配置或重配  `/key` 管理远程密钥  `/test` 诊断连接  `/codex` Codex 项目接入向导  `/manual` 切回手动  `/ai` 读取配置  `/help` 查看帮助  `/exit` 退出。
 - 旧版个人配置会保留。如已接入宿主，在新目录运行 `node run.mjs codex install --project <项目目录>`（或 `node run.mjs prepare`）即可原地更新路径，不产生重复条目。单独预览无需接入宿主。
 
 ## 先看效果
@@ -44,11 +45,12 @@ node run.mjs test
 node run.mjs preview "这个通行证后面太肝了，帮我看看，免费档别动，先别改表。"
 ```
 
-命令行亦支持以下排查与重配命令：
+命令行亦支持以下排查、密钥与重配命令：
 
-- `node run.mjs check`：查看配置文件路径、当前模型、完整请求去向、超时设置与开启状态。
+- `node run.mjs check`：查看配置文件路径、当前模型、完整请求去向、超时设置、`allowRemote` 远程状态、开启状态以及密钥来源状态（`环境变量 INTENT_BRIDGE_KEY` / `本机 api.key` / `未配置`，绝不打印密钥明文）。
 - `node run.mjs test`（同 `node run.mjs diagnose`）：测试当前模型连接与 JSON 返回格式，输出耗时与故障修复建议。
-- `node run.mjs setup`（交互终端）或 `node run.mjs setup --reconfigure`：重新配置已有模型；任意步骤输入 `/cancel` 或新配置测试未通过时，均自动完整保留旧配置。
+- `node run.mjs key [--clear|--status]`：在自己本机终端随时设置、更新、查询来源或清除 `~/.intent-bridge/api.key`（目录 `0700`、文件 `0600`，TTY 下隐藏输入回显且绝不写入 `config.json`）。
+- `node run.mjs setup`（交互终端）、`node run.mjs setup --reconfigure` 或 `node run.mjs setup <模型> <https完整地址> --allow-remote`：首次配置或重新配置本机/远程 HTTPS 模型；严禁非本机 `http://` 明文地址；任意步骤输入 `/cancel` 或连接诊断未通过时，均自动完整保留旧配置与旧密钥。
 
 预览只请求转译模型。遇到已明确的指令可能直接放行。若超时，可先预热模型，再调整个人配置里的 `timeoutMs`。终端命令可能留在 shell 历史中，预览请用模拟数据。
 
@@ -153,44 +155,42 @@ Windows 宿主的 shell 引号规则可能不同，若路径带空格的命令�
   3. **中文与阿拉伯数值校验**：同时识别阿拉伯数字、百分比与中文成数/折数/倍数/分数/基数词，拦截擅自新增的量化参数，并对「看一下」「一句话」「一次性」「一起」「一定」「万一」「十分」「半天」等日常非量化表达做防误伤处理。
   4. **对象-数量-单位归属校验**：检查多对象数值与时间/金额/频次单位的绑定关系，拦截对象与数量交叉对调或单位串换，同时允许语序调整但归属一致的合法表达。
   规则校验旨在拦截高风险误导，无法覆盖所有自然语言边界；不确定时优先丢弃整段解读、确保原话无损送达。
-- 转译模型只能看到插件内置的编辑说明、本轮文字和原话命中的词条。插件不主动读取对话记录、项目文件或图片。默认只允许本机转译服务；若明确要把文本交给远程服务，手动设置 `allowRemote` 为 `true` 并填写受信任的 HTTPS 完整接口地址，需要认证时仅通过环境变量 `INTENT_BRIDGE_KEY` 传入。
+- 转译模型只能看到插件内置的编辑说明、本轮文字和原话命中的词条。插件不主动读取对话记录、项目文件或图片。默认只允许本机转译服务；若明确要把文本交给远程服务，可通过交互式 `node run.mjs setup`（确认后写入 `allowRemote: true`）或 `node run.mjs setup <模型> <https完整地址> --allow-remote` 填写受信任的 HTTPS 完整接口地址。需要认证时优先读取环境变量 `INTENT_BRIDGE_KEY`，未设置环境变量时自动回退读取本机 `0600` 权限文件 `~/.intent-bridge/api.key`（由 `node run.mjs key` 或交互式远程 `setup` 安全写入，绝不写入 `config.json`、日志或盲评报告）。
 - 转译是推测，不能代替权限审批。Codex 会把附加内容作为开发者上下文。对不可信输入或涉及删改、发布、付款等敏感操作，建议停用自动附加、单独预览。
 
 ## 怎么判断是否值得长期用（20 组对照盲评工具）
 
-仓库 `checks/ab-eval.mjs` 已内置标准 20 组（A01–A20，共 40 次独立会话）与 4 类控制用例的开关对照盲评工具：
+仓库 `checks/ab-eval.mjs` 已内置标准 20 组（A01–A20，共 40 次独立会话）与 4 类控制用例的开关对照盲评工具，**默认自动读取 `~/.intent-bridge/config.json` 与本机密钥（`INTENT_BRIDGE_KEY` 或 `~/.intent-bridge/api.key`）**，无需在命令行明文粘贴密钥：
 
 ```sh
-# 离线回环闭环自测（无需真实模型，验证评测与盲评汇总流程）
+# 1. 离线回环闭环自测（无需外部模型或密钥，验证评测与盲评汇总流程）
 node ../checks/ab-eval.mjs --self-test
 
-# 接入真实模型后：先试跑 2 组（IB-08）
-node ../checks/ab-eval.mjs \
-  --translator-url http://127.0.0.1:11434/v1/chat/completions --translator-model <转译模型> \
-  --agent-url http://127.0.0.1:11434/v1/chat/completions --agent-model <主助手模型> \
-  --limit 2 --out ./eval-pilot
+# 2. 完成本机或远程 HTTPS 配置后：按 IB-08 先试跑 2 组（4 次独立会话）验证连通性与耗时
+node ../checks/ab-eval.mjs --limit 2 --out ../eval-results/pilot
 
-# 确认无误后跑全量 20 组（共 40 次独立会话，生成盲评卷 blind-sheet.md/.json）
-node ../checks/ab-eval.mjs \
-  --translator-url http://127.0.0.1:11434/v1/chat/completions --translator-model <转译模型> \
-  --agent-url http://127.0.0.1:11434/v1/chat/completions --agent-model <主助手模型> \
-  --limit 20 --out ./eval-full
+# 3. 确认无误后按 IB-09 跑全量 20 组（40 次独立会话，自动轮换先后顺序，可选 --agent-model 指定更强主执行模型）
+node ../checks/ab-eval.mjs --out ../eval-results/round1
+# 如需用不同密钥调用主执行模型，可通过环境变量 AB_EVAL_AGENT_KEY 覆盖
 
-# 人工填写 blind-sheet.json 盲评后解盲并按四大试用标准自动判定
-node ../checks/ab-eval.mjs \
-  --score ./eval-full/blind-sheet.json \
-  --key ./eval-full/answer-key.json \
-  --runs ./eval-full/raw-runs.json
+# 4. 人工阅读 blind-sheet.md（已打乱为「方案甲 / 方案乙」并隐藏开关状态），在 blind-sheet.json 填好盲评后一键揭盲生成中文建议报告 verdict-report.md
+node ../checks/ab-eval.mjs --score ../eval-results/round1
 ```
+
+产物说明（`eval-results/` 已加入 `.gitignore`，严禁入库）：
+- `blind-sheet.md` / `blind-sheet.json`：左右随机打乱为「方案甲 / 方案乙」、完全隐藏开关状态与附加标记的盲评卷；
+- `sessions-private.json`：仅本地留存真实开关映射、每次转译耗时、候选解读原文及是否直通/拒绝/超时（评分前请勿打开，且严禁包含任何密钥）；
+- `metrics-preview.json`：客观调用与耗时统计（总请求、附加数、语义拒绝数、超时/异常数、冷启动耗时、热启动中位数耗时）；
+- `verdict-report.md`：运行 `--score <目录>` 后生成的完整中文《20 组开关对照盲评与 Codex 默认模式建议报告》。
 
 判定标准：严重错误 = 0、20 组首答可用数净增 ≥ 3 组、实际转译热启动耗时中位数 ≤ 2000 ms（且存在有效调用）、日常可靠性（单次注册/重复注册/断连/卸载）4 项全过。未全部达标前，建议保持按需预览模式，不默认开启自动附加。
 
 ## 验证范围
 
 - **离线/回环自动化已验证（Linux，Node.js 22+）**：
-  - `node --test`：**52 / 52 全部通过**（覆盖基础回归、R01–R04 与变体、IB-03～IB-05 控制台与诊断、IB-06 Codex 接入向导全路径、A01–A20 全部 20 组正反例与 4 类控制用例、盲评决策器、DeepSeek Harness 7 类完整边界与多宿主清单/片段协议一致性）。
+  - `node --test`：**55 / 55 全部通过**（覆盖基础回归、R01–R04 与变体、IB-03～IB-05 控制台与诊断、IB-06 Codex 接入向导全路径、A01–A20 全部 20 组正反例与 4 类控制用例、盲评决策器、DeepSeek Harness 7 类完整边界、多宿主清单/片段协议一致性，以及 v0.3.1 的 `0600` `api.key` 密钥优先级与零明文泄露、真 TLS 远程 HTTPS 交互/命令行配置与失败保底、`ab-eval.mjs` 自动读取远程配置试跑与揭盲报告闭环）。
   - `node ../checks/semantic-cases.mjs`：**8 / 8 全部通过**。
-  - `node ../checks/ab-eval.mjs --self-test`：**20 组 40 会话 + 4 类控制用例 + 盲评汇总全链路自测通过**。
+  - `node ../checks/ab-eval.mjs --self-test`：**20 组 40 会话 + 4 类控制用例 + 盲评汇总与 `verdict-report.md` 全链路自测通过**。
   - `agy plugin validate .`（只读校验）：**通过（Agent Plugins 1.1，`hooks 1`）**。
 - **真实 Codex CLI 0.177.4 + 回环模拟接口端到端已验证（Linux 隔离临时目录，含中文与空格路径）**：
   - `node ../checks/codex-e2e.mjs`：**6 大场景全部通过**（走正常项目信任 + 官方交互式 `Hooks need review` 信任流程，零逃生标志：正常口语请求单次附加、语义冲突拦截零附加、`#raw` 跳过零调用、503 断连零阻断、项目级 `codex disable` 停用零调用、叠加人工修改后 `codex uninstall` 卸载零调用且 100% 保留第三方钩子）。

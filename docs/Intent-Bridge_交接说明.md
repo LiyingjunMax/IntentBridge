@@ -1,8 +1,8 @@
 # Intent Bridge｜AI 开发交接说明
 
-**当前版本 v0.3.0　·　已完成首轮全部工具链与真实 Codex CLI（Linux 隔离）验证　·　更新日期 2026-12-16（原交接日期 2026-12-15）**
+**当前版本 v0.3.1　·　远程 HTTPS 安全配置与 20 组盲评一键接入就绪　·　更新日期 2026-12-16（原交接日期 2026-12-15）**
 
-> **v0.3.0 最新进展（2026-12-16）**：已完成第三阶段 **IB-06～IB-10** 及第 6 节多宿主离线加固，版本号更新为 `0.3.0`。Codex 项目级接入/差异预览/备份/去重/降级/停用/安全卸载向导、基于真实 `codex-cli 0.177.4` 正常信任流程的 6 场景隔离端到端验证、A01–A20 开关对照盲评工具链、核心语义校验精修及 DeepSeek Harness 7 类边界回归均已落地并全部通过。详细记录见下文第 10 节、[`CHANGELOG.md`](../CHANGELOG.md) 与 [`PROGRESS.md`](../PROGRESS.md)。
+> **v0.3.1 最新进展（2026-12-16）**：落实阶段产品决策——**采用远程 OpenAI 兼容 HTTPS 接口直接在本机实跑 20 组（40 会话）盲评，暂缓扩展新宿主，先定版 Codex 试用与默认开关策略**。本版本新增 `keyPath` + `resolveApiKey()`（`INTENT_BRIDGE_KEY` > 本机 `0600` `~/.intent-bridge/api.key`）、交互/命令行远程 HTTPS 安全配置、`node run.mjs key [--clear]`、控制台 `/key`、`check` 密钥来源状态（零明文）及 `checks/ab-eval.mjs` 自动读取本机配置一键实跑与 `--score <目录>` 中文建议报告 `verdict-report.md`。详见下文第 11 节、[`CHANGELOG.md`](../CHANGELOG.md) 与 [`PROGRESS.md`](../PROGRESS.md)。
 
 ## 1. 用户想解决什么问题
 
@@ -178,3 +178,59 @@ Windows 手动体验可双击 `intent-bridge/start.cmd`。看到「请输入原�
    - **当前产品默认策略**：在真实模型完成上述 40 会话盲评并确认四项指标全达标前，继续保持「不自动改动宿主配置、按需预览优先、项目级显式接入且可一键停用/卸载」的保守默认策略。
 2. **Windows 实机验收**：在 Windows 含中文和空格路径下解压 `releases/intent-bridge-v0.3.0.zip`，双击 `intent-bridge/start.cmd` 验证启动检查与连续多行中文输入，并在 Windows 实机 Codex CLI 中验证 `node run.mjs codex install`、正常钩子信任与卸载流程。
 3. **其余宿主实机验收**：在具备真实客户端环境后，按顺序完成 DeepSeek Harness、Claude Code、Gemini CLI 与 Antigravity App 的实机端到端验证。
+
+## 11. v0.3.1 远程 HTTPS 安全配置与 20 组盲评一键接入（2026-12-16）
+
+### 11.1 阶段产品决策
+1. **盲评执行方式**：通过**远程 OpenAI 兼容 HTTPS 接口**直接在本机实跑 A01–A20 共 20 组（40 次独立会话）对照并生成盲评卷，全程无需在聊天窗口粘贴任何 API Key。
+2. **推进优先级**：**暂缓扩展新宿主**，先完成真实模型 20 组盲评并据此定版 Codex 试用与默认开关策略。
+
+### 11.2 v0.3.1 新增能力
+- **统一本机 `0600` 密钥解析（`scripts/core.mjs` & `scripts/diagnostics.mjs`）**：
+  - 导出 `keyPath`（`join(dirname(configPath), 'api.key')`）、`resolveApiKey()`、`getApiKeySource()`、`isLocalEndpoint()`。
+  - `resolveApiKey()` 优先级：`process.env.INTENT_BRIDGE_KEY` > `~/.intent-bridge/api.key`（`0600` 权限，去除首尾空白）；`interpret()`、`fetchAvailableModels()`、`diagnoseConnection()` 与 `setup` 探测统一调用 `await resolveApiKey()`，解决 Codex 钩子子进程及盲评脚本在非登录 Shell 下获取远程密钥的问题。
+- **远程 HTTPS 安全配置与独立密钥管理（`run.mjs` & `scripts/console.mjs`）**：
+  - 本机地址（`127.0.0.1`/`localhost`/`[::1]`）100% 保持原两步问答流程，不追加提问与额外推理调用。
+  - 远程地址强制 HTTPS（严禁非本机 HTTP 明文与带凭据/查询串 URL）；交互式配置提示数据外发风险并要求确认 `y`/`yes` 开启 `allowRemote: true`，未设环境变量时可顺带输入可选密钥（TTY 静默不回显，连接诊断通过后才原子保存 `config.json` 与 `0600` `api.key`，取消或测试失败完整保留旧配置与旧密钥）；命令行支持 `node run.mjs setup <模型> <https地址> --allow-remote`。
+  - 新增 `node run.mjs key [--clear|--status]` 与控制台 `/key` 管理本机 `0600` 密钥；`node run.mjs check` 展示 `allowRemote`、开启状态与密钥来源状态（零明文）。
+- **`checks/ab-eval.mjs` 一键实跑与揭盲报告**：
+  - 未显式传转译/主助手参数时，自动读取 `~/.intent-bridge/config.json`（经 `validate()` 校验）与 `resolveApiKey()`；支持 `--agent-model <主执行模型ID>`、`AB_EVAL_AGENT_KEY` 覆盖以及兼容接口 `developer` → `system` 角色自动回退。
+  - 输出目录统一生成 `blind-sheet.md` / `blind-sheet.json`（方案甲 / 方案乙随机打乱、隐藏开关状态）、`sessions-private.json`（不含密钥）、`metrics-preview.json`；`--score <输出目录>` 自动配对揭盲并按《开发计划》第 5 节四大指标生成中文建议报告 `verdict-report.md`。
+  - `.gitignore` 已忽略 `eval-results/` 与 `api.key`。
+
+### 11.3 v0.3.1 全量验证统计（Linux，Node.js v24.22.3）
+- `cd intent-bridge && node --test`：**55 / 55 全部通过**（含 `0600` `api.key` 优先级与零明文、真 TLS `127.0.0.2` 远程 HTTPS 交互/命令行配置及失败保底、`ab-eval.mjs` 自动读取远程配置试跑与 `--score` 揭盲报告闭环）。
+- `node checks/semantic-cases.mjs`：**8 / 8 全部通过（退出码 0）**。
+- `node checks/codex-e2e.mjs`：**6 / 6 真实 `codex-cli 0.177.4` 隔离场景通过（正常信任流程）**。
+- `node checks/ab-eval.mjs --self-test`：**全链路通过**。
+- `agy plugin validate intent-bridge`：**通过（Agent Plugins 1.1，`hooks 1`）**。
+- `cd intent-bridge && node run.mjs demo`：**通过（退出码 0）**。
+- 干净发布包 `releases/intent-bridge-v0.3.1.zip` 已从全新临时目录解压复跑全部测试通过。
+
+### 11.4 零密钥暴露的本机远程配置与 20 组盲评操作步骤
+在本机终端直接执行（切勿在聊天窗口粘贴 API Key）：
+
+```sh
+# 1. 进入插件目录，安全保存远程密钥（TTY 静默输入，仅存 ~/.intent-bridge/api.key，权限 0600）
+cd intent-bridge
+node run.mjs key
+
+# 2. 配置远程 HTTPS 接口（交互式或命令行二选一；会自动执行连接诊断）
+node run.mjs setup
+# 或命令行方式：
+# node run.mjs setup <转译模型ID> https://<你的兼容接口域名>/v1/chat/completions --allow-remote
+
+# 3. 检查状态与连通性（仅显示密钥来源，不打印密钥值）
+node run.mjs check
+node run.mjs test
+
+# 4. 返回仓库根目录，先按 IB-08 试跑 2 组（4 会话）确认远程链路与耗时
+cd ..
+node checks/ab-eval.mjs --limit 2 --out eval-results/pilot
+
+# 5. 确认无误后按 IB-09 跑全量 20 组（40 会话，可选 --agent-model 指定更强主执行模型）
+node checks/ab-eval.mjs --out eval-results/round1
+
+# 6. 阅读 eval-results/round1/blind-sheet.md，在 blind-sheet.json 填完盲评后一键揭盲生成中文建议报告
+node checks/ab-eval.mjs --score eval-results/round1
+```
