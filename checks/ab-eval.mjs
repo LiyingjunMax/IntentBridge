@@ -532,7 +532,7 @@ export async function resolveEvalConfigs(opts = {}) {
  * 默认使用 developer 角色传递参考解读；若目标兼容接口不支持 developer 角色（HTTP 400/422 提示 role 错误），
  * 自动回退为 system 角色重试一次以兼容主流 OpenAI 兼容远程服务。
  */
-async function callMainAgent({agentUrl, agentModel, prompt, note, apiKey, timeoutMs = 45000, noteRole = 'developer'}) {
+async function callMainAgent({agentUrl, agentModel, prompt, note, apiKey, timeoutMs = 60000, noteRole = 'developer'}) {
   const buildMessages = roleName => {
     const msgs = [];
     if (note) msgs.push({role: roleName, content: note});
@@ -566,11 +566,10 @@ async function callMainAgent({agentUrl, agentModel, prompt, note, apiKey, timeou
         messages: msgs
       })
     });
-    const elapsed = Date.now() - started;
-    return {res, elapsed};
+    return {res, started};
   };
 
-  let {res, elapsed: agentMs} = await sendOnce(messages);
+  let {res, started} = await sendOnce(messages);
   if (!res.ok && note && activeRole === 'developer' && (res.status === 400 || res.status === 422)) {
     const errText = await res.text().catch(() => '');
     if (/role|developer/i.test(errText)) {
@@ -578,7 +577,7 @@ async function callMainAgent({agentUrl, agentModel, prompt, note, apiKey, timeou
       messages = buildMessages(activeRole);
       const retry = await sendOnce(messages);
       res = retry.res;
-      agentMs = retry.elapsed;
+      started = retry.started;
     } else {
       throw Error(`主助手接口返回 HTTP ${res.status}：${errText.slice(0, 200)}`);
     }
@@ -589,6 +588,7 @@ async function callMainAgent({agentUrl, agentModel, prompt, note, apiKey, timeou
     throw Error(`主助手接口返回 HTTP ${res.status}：${body.slice(0, 200)}`);
   }
   const payload = await res.json();
+  const agentMs = Date.now() - started;
   const reply = payload?.choices?.[0]?.message?.content;
   if (typeof reply !== 'string') {
     throw Error('主助手接口响应缺少 choices[0].message.content 字符串');
@@ -629,16 +629,21 @@ export async function runPairedEvaluation({
       let translatorStatus = 'disabled';
       let translatorMs = 0;
       let translatorAttempted = false;
+      let translatorReason = null;
+      let translatorCandidate = null;
       let note;
 
       if (variant === 'on') {
         const t0 = Date.now();
         const res = await interpret(item.prompt, {
           config: translatorConfig,
+          includeDebug: true,
           ...(typeof translatorApiKey === 'string' ? {apiKey: translatorApiKey} : {})
         });
         translatorMs = Date.now() - t0;
         translatorStatus = res.status;
+        translatorReason = res.reason || null;
+        translatorCandidate = res.candidate || null;
         translatorAttempted = !['skipped', 'disabled', 'config'].includes(res.status);
         note = res.note;
       }
@@ -660,6 +665,8 @@ export async function runPairedEvaluation({
         translatorStatus,
         translatorAttempted,
         translatorMs,
+        translatorReason,
+        translatorCandidate,
         annotated: Boolean(note),
         note: note || null,
         noteRole: agentRes.noteRole,

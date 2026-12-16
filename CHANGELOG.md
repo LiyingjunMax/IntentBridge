@@ -1,5 +1,42 @@
 # Intent Bridge 变更记录（CHANGELOG）
 
+## [v0.3.2] - 2026-12-16
+
+完成 **DeepSeek 开放平台真实模型（`deepseek-chat`）** 全链路验证（IB-04 连通诊断、IB-05 多行 `/paste` 真实试译与 4 控制用例、IB-08 2 组试跑、IB-09 20 组共 40 次独立会话严格盲评与 IB-10 定版交付），并依据真实模型反馈加固密钥防误粘贴保护与 3 类核心解析/校验边角。
+
+### 新增与加固
+- **`run.mjs key` / `setup` / 控制台 `/key` 防多行命令误粘贴保护**（`intent-bridge/run.mjs`、`scripts/console.mjs`）：
+  - 新增 `validateApiKeyInput()` 校验待保存密钥：当输入包含任意空白字符（空格、制表符、换行）、命令连接符（`&&` / `;` / `||`）或以常见命令词（`node`、`npm`、`cd` 等独立词或后接分隔符）开头时，拒绝写入 `api.key` 并保留已有密钥，输出清晰中文提示「检测到输入包含空格或命令行文本，疑似多行命令粘贴串行。请单独运行 node run.mjs key，出现 > 后再粘贴纯密钥」。
+- **正式脱敏盲评报告与 Codex 默认模式正式定版**（`docs/Intent-Bridge_真实模型盲评报告.md`）：
+  - 基于 `deepseek-chat`（`https://api.deepseek.com/v1/chat/completions`）完成 A01–A20 共 20 组（40 会话）先盲评后揭盲评测（揭盲前 `blind-sheet.json` SHA-256：`62a0d15109031b9f22716283a92616a9702643ab3018dc854f40e87a9d200b72`）：
+    - 严重错误：**0 例**（开启 0 / 关闭 0，达标）；
+    - 首答可用性：开启 **18 / 20** vs 关闭 **16 / 20**，净增 **+2 组**（A07/A10/A16 三胜防幻觉保约束，A04 一负，未达 ≥ 3 组门槛）；
+    - 转译等待成本：热启动中位数 **916 ms**（冷启动 **1104 ms**，均值 960 ms，范围 775–1409 ms，**0 超时**，达标）；
+    - 日常可靠性：Linux + 真实 `codex-cli 0.177.4` 隔离环境 4/4 全过（Windows 实机待验）。
+  - 严格按《开发计划》第 5 节标准正式定版：**Codex 保持按需预览 / 手动模式（`manual_preview_only`）**，暂不设为默认开启自动附加。
+- **评测器统计与归因能力微调**（`checks/ab-eval.mjs`、`intent-bridge/scripts/core.mjs`）：
+  - `ab-eval.mjs` 将主助手长回答生成超时放宽至 `60000 ms`（插件转译仍严格执行 `config.json` 的 `8000 ms`），修正 `agentMs` 统计落点为完整读完响应 JSON 后，并在 `sessions-private.json` 记录 `translatorReason` / `translatorCandidate`（盲评卷严格零泄露）以支持揭盲后逐题归因。
+  - `core.mjs` 的 `interpret()` 新增可选参数 `includeDebug: true`（默认不传时返回结构与既有约定 100% 兼容）。
+
+### 基于真实盲评首轮反馈的 3 类边角修复（`intent-bridge/scripts/core.mjs`）
+- **A14 排除项否定介词防误杀**：在 `checkNegationAndScope` 与 `detectPolarity` 中允许否定词与排除项之间出现常见介词（如「不是从第 2 天开始」），同时保持肯定采用排除项（「从第 2 天开始」）仍被严格拦截。
+- **A18 动补语“一次”防误杀**：在 `extractQuantities` 中仅对前方无频次/限额/赋值/序数词修饰的动补语「一次」（如「额外付费一次」「双击一次」）防误伤；「每天一次」「降到一次」「限制为一次」等仍按新增量化参数严格拦截。
+- **A17 尾部多余花括号保守容错**：新增 `parseModelJsonObject()`，在标准 `JSON.parse` 失败且模型输出以 `{` 开头、`}}` 结尾时保守尝试去除 1 个多余尾部 `}`；真正截断或非法 JSON 仍返回 `invalid` 安全直通。
+- 以上 3 类边角（含正反回归）与 `key` 防误粘贴保护均已固化至 `intent-bridge/bridge.test.mjs`（累计 **57 项**），且对 A14/A17/A18 完成真实 `deepseek-chat` 复测（全部返回 `ok`）。
+
+### 版本测试对比
+| 测试项 | v0.3.1 | v0.3.2 |
+| --- | --- | --- |
+| `cd intent-bridge && node --test` | 55 / 55 通过 | **57 / 57 通过**（新增 `key` 防误粘贴与 3 类真实模型边角回归） |
+| `node checks/semantic-cases.mjs` | 8 / 8 通过（退出码 0） | **8 / 8 通过（退出码 0）** |
+| `node checks/codex-e2e.mjs` | 6 / 6 真实 `codex-cli 0.177.4` 场景通过 | **6 / 6 真实 `codex-cli 0.177.4` 隔离场景通过（正常信任流程）** |
+| `node checks/ab-eval.mjs --self-test` | 通过 | **通过** |
+| `agy plugin validate intent-bridge` | 通过（Agent Plugins 1.1，`hooks 1`） | **通过（Agent Plugins 1.1，`hooks 1`）** |
+| `node run.mjs demo` | 通过 | **通过** |
+| DeepSeek 真实模型实测（`deepseek-chat`） | 待实跑 | **连通（1069 ms）、多行 `/paste`、4 控制用例、IB-08 2 组与 IB-09 20 组（40 会话）严格盲评全部完成** |
+
+---
+
 ## [v0.3.1] - 2026-12-16
 
 围绕**远程 OpenAI 兼容 HTTPS 接口零聊天暴露安全配置**与 **A01–A20（40 会话）真实模型盲评一键接入**完成小版本升级。依据当前阶段产品决策，本阶段采用远程 OpenAI 兼容 HTTPS 接口直接在本机实跑 20 组对照盲评，**暂缓扩展新宿主**，优先完成真实模型盲评并定版 Codex 试用与默认开关策略。

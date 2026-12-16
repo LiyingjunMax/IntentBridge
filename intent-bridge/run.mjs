@@ -76,12 +76,32 @@ async function writePrivateFileAtomic(targetPath, content) {
   await chmod(targetPath, 0o600).catch(() => {});
 }
 
+/** 疑似多行命令粘贴串行时的常见命令行起始词（独立词或紧跟空白/分隔符，避免误伤十六进制等合法密钥前缀） */
+const SUSPICIOUS_KEY_CMD_RE =
+  /^(?:node|npm|npx|pnpm|yarn|cd|ls|dir|pwd|cat|echo|export|set|unset|curl|wget|git|bash|sh|zsh|cmd|powershell|pwsh|python|python3|pip|sudo|chmod|chown|rm|mv|cp|mkdir|cls|clear)(?:$|\s|[;&|./\\])/i;
+
+/** 误粘贴命令行文本时的统一中文提示 */
+const KEY_PASTE_GUARD_MESSAGE =
+  '检测到输入包含空格或命令行文本，疑似多行命令粘贴串行。请单独运行 node run.mjs key，出现 > 后再粘贴纯密钥';
+
+/**
+ * 校验待保存的远程接口密钥，防止用户在终端一次性粘贴多行命令时将后续命令行误保存为 api.key。
+ * 当待保存密钥包含任意空白字符（空格、制表符、换行）、命令连接符（&& / ; / ||）或常见命令词前缀时拒绝写入。
+ */
+function validateApiKeyInput(secret) {
+  const raw = String(secret ?? '');
+  if (!raw.trim()) throw Error('密钥不能为空。');
+  if (/\s|&&|;|\|\|/u.test(raw) || SUSPICIOUS_KEY_CMD_RE.test(raw)) {
+    throw Error(KEY_PASTE_GUARD_MESSAGE);
+  }
+  return raw;
+}
+
 /**
  * 将远程接口密钥以 0600 权限安全写入本机 keyPath（绝不写入 config.json，绝不打印明文）。
  */
 async function saveApiKeyFile(secret) {
-  const cleaned = String(secret ?? '').trim();
-  if (!cleaned) throw Error('密钥不能为空。');
+  const cleaned = validateApiKeyInput(secret);
   await writePrivateFileAtomic(keyPath, cleaned + '\n');
 }
 
@@ -275,11 +295,19 @@ async function setup(input) {
         allowRemote = true;
 
         if (!process.env.INTENT_BRIDGE_KEY?.trim()) {
-          const keyInput = await askLine(
-            `远程接口密钥（可选，直接回车跳过或保留已有本机密钥；密钥仅以 0600 权限保存在 ${keyPath}，不会写入 config.json，输入 /cancel 取消）\n> `,
-            {secret: true}
-          );
-          if (keyInput) pendingApiKey = keyInput;
+          const rawKeyInput = input
+            ? await input(
+                `远程接口密钥（可选，直接回车跳过或保留已有本机密钥；密钥仅以 0600 权限保存在 ${keyPath}，不会写入 config.json，输入 /cancel 取消）\n> `,
+                {secret: true}
+              )
+            : await reader.readLine(
+                `远程接口密钥（可选，直接回车跳过或保留已有本机密钥；密钥仅以 0600 权限保存在 ${keyPath}，不会写入 config.json，输入 /cancel 取消）\n> `,
+                {secret: true}
+              );
+          if (rawKeyInput === null) throw Error(cancelMsg);
+          const trimmedKey = String(rawKeyInput).trim();
+          if (trimmedKey === '/cancel' || trimmedKey === '/exit') throw Error(cancelMsg);
+          if (trimmedKey) pendingApiKey = validateApiKeyInput(rawKeyInput);
         }
       }
 
@@ -413,7 +441,8 @@ async function manageKey(keyArgs = [], input) {
       console.log('未输入新密钥，保留当前密钥状态。');
       return;
     }
-    await saveApiKeyFile(trimmed);
+    // 传入原始读取内容校验，防止首尾空格、制表符、命令行串行或命令连接符被静默写入 api.key
+    await saveApiKeyFile(rawAnswer);
     console.log(`已保存至 ${keyPath} (权限 0600)`);
     if (envActive) {
       console.log('提示：当前环境同时存在 INTENT_BRIDGE_KEY 环境变量，运行时将优先使用环境变量。');

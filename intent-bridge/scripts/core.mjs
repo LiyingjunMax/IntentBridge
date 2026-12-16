@@ -337,8 +337,9 @@ function checkNegationAndScope(raw, intent, question, verbatimConstraints) {
       const compactSub = sub.replace(/\s+/g, '');
       const pos = compactSub.indexOf(ex);
       if (pos < 0) continue;
-      const before = compactSub.slice(Math.max(0, pos - 6), pos);
-      if (!/(?:不是|而非|而不是|非|排除|不含|不从|不在|别|不要)$/u.test(before)) {
+      const before = compactSub.slice(Math.max(0, pos - 8), pos);
+      // 允许否定词与排除项之间出现常见介词（例如“不是从第 2 天开始”“而非在第 2 天”）
+      if (!/(?:不是|而非|而不是|非|排除|不含|不从|不在|别|不要)(?:从|在|自|由|按|以|于|用|为|给|把|将)?$/u.test(before)) {
         return {ok: false, reason: 'excluded_option_asserted'};
       }
     }
@@ -540,8 +541,10 @@ function detectPolarity(rawText, start) {
     rawText.lastIndexOf('；', start - 1),
     rawText.lastIndexOf('\n', start - 1)
   );
-  const before = rawText.slice(Math.max(clauseStart + 1, start - 10), start);
-  return /(?:不是|而非|而不是|非)\s*(?:第\s*)?$/u.test(before) ? 'negated' : 'positive';
+  const before = rawText.slice(Math.max(clauseStart + 1, start - 12), start);
+  return /(?:不是|而非|而不是|非)\s*(?:(?:从|在|自|由|按|以|于|用|为|给|把|将)\s*)?(?:第\s*)?$/u.test(before)
+    ? 'negated'
+    : 'positive';
 }
 
 const UNIT_PATTERN =
@@ -665,6 +668,18 @@ export function extractQuantities(text) {
     if (rawUnit === '分' && /^[析配支部类组辨开享割解别层离歧]/u.test(text.slice(m.index + m[0].length))) continue;
     // 防误伤：单独的中文“一”搭配“个/种/项/条/份”等常见不定冠词，且前方无数量约束前缀时，视为“a/an”而非量化目标
     if (numToken === '一' && !prefix && INDEFINITE_CLASSIFIERS.has(rawUnit)) continue;
+    // 防误伤：动补语“一次”（如“额外付费一次”“双击一次”）仅在前方无频次/上下限/赋值/序数词时视为非量化动补语；
+    // 若前方为“每天/降到/限制为/最多/仅/总共”等约束词，仍按量化数值严格提取。
+    if (numToken === '一' && rawUnit === '次' && !prefix) {
+      const preCtx = text.slice(Math.max(0, m.index - 4), m.index).replace(/\s+/g, '');
+      if (
+        !/(?:每天|每日|每周|每月|每年|每|降到|降至|升到|升至|调到|调至|改为|改成|设为|限制为|限为|限定为|限定|限制|最多|至少|不到|超过|大于|小于|等于|只有|仅有|总共|一共|共|第|多|少|加|减|到|至|为)$/u.test(
+          preCtx
+        )
+      ) {
+        continue;
+      }
+    }
     const val = parseChineseOrArabicNumber(numToken);
     if (Number.isNaN(val)) continue;
     const numOffset = m[0].indexOf(numToken);
@@ -918,6 +933,31 @@ export async function readConfig() {
 }
 
 /**
+ * 解析模型返回的 JSON 对象文本。
+ * 兼容常见 Markdown 代码围栏，并保守容错真实远程模型偶发的单个尾部多余右花括号（如 `...}}`）；
+ * 其余非法 JSON 仍抛出 SyntaxError，由调用方按 invalid 安全直通。
+ */
+function parseModelJsonObject(rawContent) {
+  const cleaned = rawContent
+    .trim()
+    .replace(/^\x60{3}(?:json)?\s*/i, '')
+    .replace(/\s*\x60{3}$/, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch (err) {
+    if (cleaned.startsWith('{') && cleaned.endsWith('}}')) {
+      const trimmedBrace = cleaned.slice(0, -1);
+      const parsed = JSON.parse(trimmedBrace);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    }
+    throw err;
+  }
+}
+
+/**
  * 调用转译模型并对候选结果执行语义校验。
  * 任何超时、网络异常、坏格式或语义校验未通过均不会抛出未捕获异常，由上层保持原话直通。
  */
@@ -969,12 +1009,18 @@ export async function interpret(raw, options = {}) {
     }
     const s = JSON.parse(Buffer.concat(chunks).toString('utf8')).choices?.[0]?.message?.content;
     if (typeof s !== 'string') return {status: 'invalid'};
-    const item = JSON.parse(s.trim().replace(/^\x60{3}(?:json)?\s*/i, '').replace(/\s*\x60{3}$/, ''));
+    const item = parseModelJsonObject(s);
     if (typeof item?.intent !== 'string') return {status: 'invalid'};
 
     const checked = validateCandidate(raw, item);
-    if (!checked.ok) return {status: checked.status};
-    return {status: 'ok', note: formatNote(checked.data)};
+    if (!checked.ok) {
+      return options.includeDebug
+        ? {status: checked.status, reason: checked.reason, candidate: item}
+        : {status: checked.status};
+    }
+    return options.includeDebug
+      ? {status: 'ok', note: formatNote(checked.data), candidate: checked.data}
+      : {status: 'ok', note: formatNote(checked.data)};
   } catch (e) {
     return {status: e.name === 'TimeoutError' ? 'timeout' : e.name === 'SyntaxError' ? 'invalid' : 'unavailable'};
   }

@@ -1,8 +1,8 @@
 # Intent Bridge｜AI 开发交接说明
 
-**当前版本 v0.3.1　·　远程 HTTPS 安全配置与 20 组盲评一键接入就绪　·　更新日期 2026-12-16（原交接日期 2026-12-15）**
+**当前版本 v0.3.2　·　DeepSeek 真实模型 40 会话盲评完成与 Codex 默认模式定版　·　更新日期 2026-12-16（原交接日期 2026-12-15）**
 
-> **v0.3.1 最新进展（2026-12-16）**：落实阶段产品决策——**采用远程 OpenAI 兼容 HTTPS 接口直接在本机实跑 20 组（40 会话）盲评，暂缓扩展新宿主，先定版 Codex 试用与默认开关策略**。本版本新增 `keyPath` + `resolveApiKey()`（`INTENT_BRIDGE_KEY` > 本机 `0600` `~/.intent-bridge/api.key`）、交互/命令行远程 HTTPS 安全配置、`node run.mjs key [--clear]`、控制台 `/key`、`check` 密钥来源状态（零明文）及 `checks/ab-eval.mjs` 自动读取本机配置一键实跑与 `--score <目录>` 中文建议报告 `verdict-report.md`。详见下文第 11 节、[`CHANGELOG.md`](../CHANGELOG.md) 与 [`PROGRESS.md`](../PROGRESS.md)。
+> **v0.3.2 最新进展（2026-12-16）**：已基于本机 `0600` `api.key` 完成 DeepSeek 开放平台真实模型（`deepseek-chat`）的连通诊断（1069 ms）、首轮示例试译、`/paste` 3 行多行单次提交、4 类控制用例、IB-08 2 组试跑与 IB-09 20 组（40 会话）严格盲评（严重错误 **0 例**、热启动中位数 **916 ms**、首答可用 **18/20 vs 16/20，净增 +2 组**）。严格按第 5 节标准正式定版 **Codex 保持按需预览/手动模式（`manual_preview_only`）**，同步新增 `run.mjs key` 防多行命令误粘贴保护并精修首轮揭盲发现的 3 类真实模型边角（A14/A18/A17），详见下文第 12 节及 [`Intent-Bridge_真实模型盲评报告.md`](./Intent-Bridge_真实模型盲评报告.md)。
 
 ## 1. 用户想解决什么问题
 
@@ -234,3 +234,18 @@ node checks/ab-eval.mjs --out eval-results/round1
 # 6. 阅读 eval-results/round1/blind-sheet.md，在 blind-sheet.json 填完盲评后一键揭盲生成中文建议报告
 node checks/ab-eval.mjs --score eval-results/round1
 ```
+
+## 12. v0.3.2 DeepSeek 真实模型盲评完成与定版交付（2026-12-16）
+
+### 12.1 真实模型全链路实测与盲评结论
+- **连通与 IB-04 / IB-05 真实模型闭环**：使用本机 `0600` `~/.intent-bridge/api.key` 连接 `https://api.deepseek.com/v1/chat/completions`（`deepseek-chat`，`allowRemote: true`，`timeoutMs: 8000`）：`node run.mjs test` 诊断通过（**1069 ms**）；首轮示例试译与 `/paste` 3 行多行单次提交全部正常；4 类控制用例（`/plan`、`#raw`、`好的`、超时/断连回退）全过。
+- **IB-08 试跑与 IB-09 20 组（40 会话）严格盲评**：
+  - 揭盲前锁定 `blind-sheet.json` SHA-256：`62a0d15109031b9f22716283a92616a9702643ab3018dc854f40e87a9d200b72`。
+  - **四大核心指标**：严重错误 **0 例**（达标）；热启动转译中位数 **916 ms**（冷启动 1104 ms，0 超时，达标）；Linux + 真实 `codex-cli 0.177.4` 日常可靠性 4/4 全过（Windows 实机待验）；首答可用性开启 **18 / 20** vs 关闭 **16 / 20**，净增 **+2 组**（A07/A10/A16 三胜防幻觉保约束，A04 一负，未达 ≥ 3 组门槛）。
+  - **正式默认模式结论**：按《开发计划》第 5 节规则定版为**保留按需预览 / 手动模式（`manual_preview_only`）**，暂不设为默认开启自动附加。详见 [`Intent-Bridge_真实模型盲评报告.md`](./Intent-Bridge_真实模型盲评报告.md)。
+
+### 12.2 v0.3.2 实战加固与测试统计
+- **`run.mjs key` 防多行命令误粘贴保护**：拒绝含空格、制表符、换行、`&&`/`;` 或常见命令行前缀的误粘贴输入，保留已有合法密钥并输出清晰中文提示。
+- **`core.mjs` 精修 3 类真实模型边角**：修复 A14 否定介词（`不是从第 2 天开始`）、A18 非限制性动补语「一次」（`额外付费一次`）与 A17 模型偶发尾部多余 `}`（`...}}`）容错；保留第一轮原始数据不变，3 题真实复测全部返回 `ok`。
+- **v0.3.2 干净发布包复测**：`releases/intent-bridge-v0.3.2.zip` 从全新临时目录解压复跑 `node --test`（**57/57**）、`checks/semantic-cases.mjs`（**8/8**）、`checks/codex-e2e.mjs`（**6/6**）、`checks/ab-eval.mjs --self-test`、`node run.mjs demo` 与 `agy plugin validate intent-bridge` 全部通过。
+- **仍待验证边界**：Windows 实机双击 `start.cmd` 与 Windows 实机 Codex 会话，以及 DeepSeek Harness / Claude Code / Gemini CLI / Antigravity App 实机端到端验收。

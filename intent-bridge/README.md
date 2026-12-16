@@ -1,8 +1,8 @@
-# Intent Bridge · 提示词意图转译插件 0.3.1
+# Intent Bridge · 提示词意图转译插件 0.3.2
 
 在你按发送后、主助手开始处理前，先让另一个对话模型读一遍本轮原话。它可以补充一句意图解读、逐字摘录的限制，以及一个需要核对的问题。原话始终保留。主助手结合已有对话自行判断是否要追问。
 
-> **默认模式策略**：本插件在未经你于自身模型上确认效果前，**绝不会自动改动任何宿主配置**；首次打开默认为按需预览（无配置时为手动模式零调用）。在真实模型完成 20 组对照盲评并确认达标前，建议先在测试项目试用；接入后如出现任何误导，可立即执行项目级停用或全局暂停一键回退。
+> **默认模式策略（v0.3.2 正式定版）**：依据 DeepSeek 真实模型（`deepseek-chat`）A01–A20 共 20 组（40 会话）严格盲评结果（严重错误 **0 例**、热启动中位数 **916 ms**、首答可用开启 18/20 vs 关闭 16/20 净增 **+2 组**，因基线已达 80% 略低于 ≥ 3 组门槛），本插件当前保持**按需预览 / 手动模式（`manual_preview_only`）为默认策略**，绝不自动改动宿主配置；接入 Codex 测试项目需显式执行 `node run.mjs codex install`，且随时可一键 `codex disable` 或全局暂停回退。
 
 ## Windows 快速开始与启动排障
 
@@ -49,7 +49,7 @@ node run.mjs preview "这个通行证后面太肝了，帮我看看，免费档�
 
 - `node run.mjs check`：查看配置文件路径、当前模型、完整请求去向、超时设置、`allowRemote` 远程状态、开启状态以及密钥来源状态（`环境变量 INTENT_BRIDGE_KEY` / `本机 api.key` / `未配置`，绝不打印密钥明文）。
 - `node run.mjs test`（同 `node run.mjs diagnose`）：测试当前模型连接与 JSON 返回格式，输出耗时与故障修复建议。
-- `node run.mjs key [--clear|--status]`：在自己本机终端随时设置、更新、查询来源或清除 `~/.intent-bridge/api.key`（目录 `0700`、文件 `0600`，TTY 下隐藏输入回显且绝不写入 `config.json`）。
+- `node run.mjs key [--clear|--status]`：在自己本机终端随时设置、更新、查询来源或清除 `~/.intent-bridge/api.key`（目录 `0700`、文件 `0600`，TTY 下隐藏输入回显且绝不写入 `config.json`）。v0.3.2 内置防多行命令误粘贴保护：若输入包含空格、制表符、换行、`&&`/`;` 或 `node`/`npm`/`cd` 等常见命令前缀，将拒绝写入并保留已有密钥。
 - `node run.mjs setup`（交互终端）、`node run.mjs setup --reconfigure` 或 `node run.mjs setup <模型> <https完整地址> --allow-remote`：首次配置或重新配置本机/远程 HTTPS 模型；严禁非本机 `http://` 明文地址；任意步骤输入 `/cancel` 或连接诊断未通过时，均自动完整保留旧配置与旧密钥。
 
 预览只请求转译模型。遇到已明确的指令可能直接放行。若超时，可先预热模型，再调整个人配置里的 `timeoutMs`。终端命令可能留在 shell 历史中，预览请用模拟数据。
@@ -188,16 +188,18 @@ node ../checks/ab-eval.mjs --score ../eval-results/round1
 ## 验证范围
 
 - **离线/回环自动化已验证（Linux，Node.js 22+）**：
-  - `node --test`：**55 / 55 全部通过**（覆盖基础回归、R01–R04 与变体、IB-03～IB-05 控制台与诊断、IB-06 Codex 接入向导全路径、A01–A20 全部 20 组正反例与 4 类控制用例、盲评决策器、DeepSeek Harness 7 类完整边界、多宿主清单/片段协议一致性，以及 v0.3.1 的 `0600` `api.key` 密钥优先级与零明文泄露、真 TLS 远程 HTTPS 交互/命令行配置与失败保底、`ab-eval.mjs` 自动读取远程配置试跑与揭盲报告闭环）。
+  - `node --test`：**57 / 57 全部通过**（含 v0.3.2 新增的 `run.mjs key` 防多行命令误粘贴保护、DeepSeek 真实盲评首轮发现的 3 类边角回归，以及全量基础回归、R01–R04 与变体、IB-03～IB-06、A01–A20 正反例与 4 控制用例、盲评决策器、DSH 7 类边界、真 TLS 远程配置与一键盲评闭环）。
   - `node ../checks/semantic-cases.mjs`：**8 / 8 全部通过**。
   - `node ../checks/ab-eval.mjs --self-test`：**20 组 40 会话 + 4 类控制用例 + 盲评汇总与 `verdict-report.md` 全链路自测通过**。
   - `agy plugin validate .`（只读校验）：**通过（Agent Plugins 1.1，`hooks 1`）**。
+- **真实模型（DeepSeek `deepseek-chat`）连通、多行试译与 20 组严格盲评已完成**：
+  - 真实接口诊断通过（1069 ms）、首轮示例试译通过、`/paste` 3 行多行单次提交与 4 类控制用例全过；
+  - IB-08 2 组试跑与 IB-09 全量 20 组（40 会话）盲评完成：严重错误 **0 例**、热启动中位数 **916 ms**（0 超时）、首答可用开启 **18/20** vs 关闭 **16/20**（净增 **+2 组**），按第 5 节标准正式定版为**保留按需预览 / 手动模式**；首轮暴露的 3 类真实模型边角（A14 否定介词、A18 动补语“一次”、A17 尾部多余 `}`）已在 v0.3.2 精修并复测通过。完整报告见仓库 `docs/Intent-Bridge_真实模型盲评报告.md`。
 - **真实 Codex CLI 0.177.4 + 回环模拟接口端到端已验证（Linux 隔离临时目录，含中文与空格路径）**：
   - `node ../checks/codex-e2e.mjs`：**6 大场景全部通过**（走正常项目信任 + 官方交互式 `Hooks need review` 信任流程，零逃生标志：正常口语请求单次附加、语义冲突拦截零附加、`#raw` 跳过零调用、503 断连零阻断、项目级 `codex disable` 停用零调用、叠加人工修改后 `codex uninstall` 卸载零调用且 100% 保留第三方钩子）。
-- **尚未验证（需真实环境补验，严禁以离线模拟替代）**：
+- **尚未验证（需对应实机环境补验，严禁以离线模拟替代）**：
   1. Windows 实机双击 `start.cmd`、PowerShell/CMD 中文空格路径及 Windows 实机 Codex 会话表现；
-  2. 真实本机/远端大模型的 A01–A20 40 会话真实盲评质量与冷/热启动延迟；
-  3. DeepSeek Harness、Claude Code、Gemini CLI、Antigravity App 的真实客户端端到端安装与会话验证。
+  2. DeepSeek Harness、Claude Code、Gemini CLI、Antigravity App 的真实客户端端到端安装与会话验证。
 
 ## 接口参考
 

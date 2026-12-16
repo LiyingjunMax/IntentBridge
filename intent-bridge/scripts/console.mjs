@@ -211,8 +211,8 @@ export async function chat({setup, prepare, info, codex, key, offline = false}) 
         const keyTokens = raw.slice('/key'.length).trim().split(/\s+/).filter(Boolean);
         try {
           await key(keyTokens, async (prompt, opts) => {
-            const line = await ask(prompt, opts);
-            if (line === null || line === '/exit') return null;
+            const line = opts?.secret ? await readRawLine(prompt, opts) : await ask(prompt, opts);
+            if (line === null || line.trim() === '/exit') return null;
             return line;
           });
         } catch (e) {
@@ -224,8 +224,8 @@ export async function chat({setup, prepare, info, codex, key, offline = false}) 
       if (raw === '/setup') {
         try {
           const res = await setup(async (prompt, opts) => {
-            const line = await ask(prompt, opts);
-            if (line === null || line === '/exit') return null;
+            const line = opts?.secret ? await readRawLine(prompt, opts) : await ask(prompt, opts);
+            if (line === null || line.trim() === '/exit') return null;
             return line;
           });
           if (res?.changed) await prepare();

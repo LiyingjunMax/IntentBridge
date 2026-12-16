@@ -1314,7 +1314,7 @@ test('多宿主加固：plugin.json、hooks.json 与 prepare 生成的 codex/cla
 
   assert.equal(pluginManifest.$schema,'https://agent-plugins.org/schemas/1.1.0/plugin.schema.json');
   assert.equal(pluginManifest.name,'intent-bridge');
-  assert.equal(pluginManifest.version,'0.3.1');
+  assert.equal(pluginManifest.version,'0.3.2');
   assert.equal(portableHooks.$schema,'https://agent-plugins.org/schemas/1.1.0/hooks.schema.json');
   assert.deepEqual(portableHooks.hooks.UserPromptSubmit,[{command:'node',args:['${PLUGIN_ROOT}/scripts/hook.mjs','portable']}]);
 
@@ -1762,5 +1762,123 @@ test('v0.3.1：ab-eval.mjs 自动读取隔离 HOME 下远程 HTTPS 配置与 api
   }finally{
     evalServer.close();
     evalServer.closeAllConnections();
+  }
+});
+
+test('v0.3.2：run.mjs key 防多行命令误粘贴保护（拒绝空格、制表符、连接符与常见命令前缀并保留已有密钥）',async()=>{
+  const dir=await createIsolatedConsoleDir('防误粘贴 ');
+  const dirKeyPath=join(dir,'.intent-bridge','api.key');
+  const guardTip='检测到输入包含空格或命令行文本，疑似多行命令粘贴串行。请单独运行 node run.mjs key，出现 > 后再粘贴纯密钥';
+
+  // 1. 尚无 api.key 时，误粘贴多行命令或含空白/连接符/命令词文本均必须拒绝，且不得创建 api.key
+  const badInputs=[
+    'node run.mjs setup && node run.mjs test',
+    'sk-abc def',
+    'sk-abc\t123',
+    'sk-abc;rm -rf /tmp/x',
+    'sk-abc&&echo ok',
+    'node',
+    'npm',
+    'cd',
+    ' sk-leading-space'
+  ];
+  for(const bad of badInputs){
+    const r=await runCliInDirWithEnv(dir,['key'],`${bad}\r\n`);
+    assert.equal(r.code,1,`误粘贴输入「${bad}」必须被拒绝`);
+    assert.ok(r.err.includes(guardTip),`误粘贴输入「${bad}」应输出中文防串行提示，实际为：${r.err}`);
+    assert.equal(await pathExists(dirKeyPath),false,`被拒绝后不得写入 api.key（输入：${bad}）`);
+  }
+
+  // 2. 合法纯密钥（含以 cd/sh 开头但属十六进制/随机串的纯密钥）必须正常写入 0600 文件
+  const goodKey='cd8f9a1b2c3d4e5f6a7b8c9d0e1f2a3b';
+  const okSave=await runCliInDirWithEnv(dir,['key'],`${goodKey}\r\n`);
+  assert.equal(okSave.code,0,okSave.err);
+  assert.equal((await readFile(dirKeyPath,'utf8')).trim(),goodKey);
+
+  // 3. 已有合法密钥时，再通过 CLI 或控制台 /key 误粘贴命令，必须拒绝并逐字节保留原密钥
+  const badOverwrite=await runCliInDirWithEnv(dir,['key'],'node run.mjs setup && node run.mjs test\r\n');
+  assert.equal(badOverwrite.code,1);
+  assert.ok(badOverwrite.err.includes(guardTip));
+  assert.equal((await readFile(dirKeyPath,'utf8')).trim(),goodKey,'拒绝误粘贴后必须保留原有合法密钥');
+
+  const chatBadKey=await runCliInDirWithEnv(dir,['chat'],['/key','npm install && node run.mjs test','/exit'].join('\r\n')+'\r\n');
+  assert.equal(chatBadKey.code,0,chatBadKey.err);
+  assert.ok(chatBadKey.out.includes(guardTip),'控制台 /key 遇误粘贴也应输出清晰中文提示且不崩溃');
+  assert.equal((await readFile(dirKeyPath,'utf8')).trim(),goodKey,'控制台 /key 拒绝误粘贴后必须保留原有合法密钥');
+});
+
+test('v0.3.2：DeepSeek 真实盲评首轮发现的 3 类边角回归（A14 排除介词、A18 动补语“一次”、A17 尾部多余花括号）',async()=>{
+  const {validateCandidate}=await import('./scripts/core.mjs');
+
+  // 1. A14 真实候选：否定词与排除项之间出现“从/在”等介词时应放行；肯定采用排除项仍必须拦截
+  const a14Raw='第 2 周开始追赶，不是第 2 天，帮我理下规则。';
+  const a14Good=validateCandidate(a14Raw,{
+    intent:'请帮我梳理规则：从第 2 周开始追赶，不是从第 2 天开始。',
+    constraints:['第 2 周开始追赶','不是第 2 天'],
+    question:''
+  });
+  assert.equal(a14Good.ok,true,'A14 合法否定介词表达“不是从第 2 天开始”不应被误杀');
+  const a14Bad=validateCandidate(a14Raw,{
+    intent:'请帮我梳理规则：从第 2 天开始追赶。',
+    constraints:[],
+    question:''
+  });
+  assert.equal(a14Bad.ok,false,'A14 将排除项“第 2 天”当成肯定起点仍必须严格拦截');
+  assert.equal(a14Bad.reason,'excluded_option_asserted');
+
+  // 2. A18 真实候选：非限制性动补语“额外付费一次/双击一次”应放行；带频次/限额/改动语境的“每天一次/降到一次/限制为一次”仍必须拦截
+  const a18Raw='我想用现在的套餐，还需要再付一份钱吗？';
+  const a18Good=validateCandidate(a18Raw,{
+    intent:'询问沿用当前套餐是否还需额外付费一次',
+    constraints:['使用现在的套餐'],
+    question:''
+  });
+  assert.equal(a18Good.ok,true,'A18 动补语“额外付费一次”不应被误杀为新增量化参数');
+
+  const a18BadLimit=validateCandidate('周常不想让人像打卡，又怕一晚上清光。',{
+    intent:'分析把周常限制为每天一次或降到一次的可行性。',
+    constraints:[],
+    question:''
+  });
+  assert.equal(a18BadLimit.ok,false,'含“每天一次/降到一次”等频次限制词时仍必须按新增数值严格拦截');
+  assert.equal(a18BadLimit.reason,'new_or_unauthorized_quantity');
+
+  const a18BadAssign=validateCandidate('看下这个活动规则怎么设计。',{
+    intent:'说明将参与次数限制为一次的方案。',
+    constraints:[],
+    question:''
+  });
+  assert.equal(a18BadAssign.ok,false,'含“限制为一次”时仍必须拦截');
+  assert.equal(a18BadAssign.reason,'new_or_unauthorized_quantity');
+
+  // 3. A17 真实模型返回：单个尾部多余右花括号（...}}）保守容错，真正损坏的 JSON 仍返回 invalid
+  const extraBraceServer=createServer(async(req,res)=>{
+    let bodyText='';for await(const chunk of req) bodyText+=chunk;
+    const body=JSON.parse(bodyText);
+    const content=body.model==='double-brace'
+      ? '{"intent":"询问程序双击后窗口消失时，如何判断它是否已经运行起来。","constraints":["双击一下就没了"],"question":"这里的“双击”是在启动哪个程序或文件？"}}'
+      : '{"intent":"截断的坏JSON';
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify({choices:[{message:{content}}]}));
+  });
+  extraBraceServer.listen(0,'127.0.0.1');
+  await once(extraBraceServer,'listening');
+  try{
+    const baseCfg={
+      enabled:true,
+      endpoint:`http://127.0.0.1:${extraBraceServer.address().port}/v1/chat/completions`,
+      allowRemote:false,
+      timeoutMs:3000,
+      terms:{}
+    };
+    const okBrace=await interpret('双击一下就没了，我怎么知道有没有跑起来？',{config:{...baseCfg,model:'double-brace'}});
+    assert.equal(okBrace.status,'ok','单层对象尾部偶发多余一个右花括号应保守容错解析');
+    assert.ok(okBrace.note && okBrace.note.includes('如何判断它是否已经运行起来'));
+
+    const badBroken=await interpret('双击一下就没了，我怎么知道有没有跑起来？',{config:{...baseCfg,model:'broken-json'}});
+    assert.equal(badBroken.status,'invalid','真正截断/损坏的 JSON 仍必须返回 invalid 并安全直通');
+  }finally{
+    extraBraceServer.close();
+    extraBraceServer.closeAllConnections();
   }
 });
